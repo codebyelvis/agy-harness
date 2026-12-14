@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+"""AGY Harness 2.0 L0 PreToolUse mechanical guard (policy-driven & machine-portable).
+
+Author: elvis
+Deterministic, low-latency checks for boundaries native permissions.deny does not cover:
+1. Built-in: block direct write/shell tampering of autoloop `scope-locks/` files.
+2. Built-in: yield immediately when AGY_READONLY_REVIEW=1 (defer to readonly-review-guard.sh).
+3. Policy-driven (~/.gemini/harness/config/harness-policy.json or HARNESS_POLICY_PATH):
+   - `protected_repos`: block writing AI process/rule docs into designated repositories.
+   - `workbench_isolation`: block cross-project writes (direct or via obsidian CLI) into a dedicated workbench.
+   - `required_build_tools`: enforce pinned build binary and required flags (e.g., Maven settings).
+   - `blocked_commands`: block retired or dormant review CLI invocations (e.g., `pi -p`).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+from typing import Any
+
+SCOPE_LOCKS_ALWAYS_MUTATE_EXES = frozenset({
+    "rm", "unlink", "mv", "truncate", "chmod", "chown", "ln", "install",
+    "dd", "rsync", "xargs", "find", "tee", "perl", "ruby", "node",
+    "sh", "bash", "zsh", "touch", "rmdir",
+})
+SCOPE_LOCKS_PIPE_SINKS = frozenset({"xargs", "rm", "unlink", "sh", "bash", "zsh", "perl", "ruby", "node"})
+PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+REDIRECT_OPS = frozenset({">", ">>", ">|", "<>", ">&", "&>", "&>>"})
+
+OBSIDIAN_CLI_BINS = frozenset({"obsidian", "obsidian-cli"})
+OBSIDIAN_WRITE_SUBCOMMANDS = frozenset({
+    "create", "append", "prepend", "delete", "move", "rename", "eval",
+})
+OBSIDIAN_WRITE_SUFFIXES = (
+    ":set", ":remove", ":delete", ":append", ":prepend", ":create", ":add", ":update",
+)
+
+WRITE_TOOLS = frozenset({
+    "write_file",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+})
+SHELL_TOOLS = frozenset({
+    "run_command",
+    "bash",
+    "shell",
+    "execute_command",
+})
+DEFAULT_FORBIDDEN_BASENAMES = frozenset({
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "handoff.md",
+    "engineering-invariants.md",
+})
+DEFAULT_FORBIDDEN_DOCS_SUBDIRS = frozenset({
+    "req",
+    "learning-candidates",
+    "review",
+    "agent-collab",
+    "superpowers",
+    "iteration",
+    "design",
+})
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n", "(", ")"})
+
+# Wrapper flags that take a separate value argument (env -S and -C are handled explicitly in _unwrap_command)
+WRAPPER_VAL_FLAGS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "command": frozenset(),
+    "time": frozenset(),
+    "nohup": frozenset(),
+}
+WRAPPER_PREFIXES = frozenset(WRAPPER_VAL_FLAGS)
+
+SAFE_PYTHON_FLAGS = frozenset({"-B", "-u", "-E", "-s", "-S", "-O", "-OO", "-I"})
+JSON_TOOL_BOOL_FLAGS = frozenset({"--sort-keys", "--no-ensure-ascii", "--json-lines", "--compact"})
+JSON_TOOL_VAL_FLAGS = frozenset({"--indent"})
+
+
+def _allow() -> dict[str, str]:
+    return {"decision": "allow"}
+
+
+def _deny(reason: str) -> dict[str, str]:
+    return {"decision": "deny", "reason": reason}
+
+
+def _resolve_home() -> Path:
+    raw = (os.environ.get("AGY_HARNESS_HOME") or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return Path.home().resolve()
+
+
+def _expand_path(raw: str, home: Path) -> Path:
+    text = raw.strip().replace("${HOME}", str(home)).replace("$HOME", str(home))
+    if text == "~":
+        return home
+    if text.startswith("~/"):
+        return home / text[2:]
+    return Path(os.path.expanduser(text))
+
+
+def load_policy(policy_path: Path | None = None) -> dict[str, Any]:
+    if policy_path is None:
+        env_path = (os.environ.get("HARNESS_POLICY_PATH") or "").strip()
+        if env_path:
+            policy_path = Path(env_path).expanduser()
+        else:
+            policy_path = _resolve_home() / ".gemini" / "harness" / "config" / "harness-policy.json"
+    if not policy_path.is_file():
+        return {}
+    try:
+        data = json.loads(policy_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _autoloop_state_dirs() -> tuple[Path, Path]:
+    home = _resolve_home()
+    raw_env = (os.environ.get("AUTOLOOP_STATE_ROOT") or "").strip()
+    if raw_env:
+        runtime_real = Path(os.path.realpath(str(_expand_path(raw_env, home))))
+        locks_real = Path(os.path.realpath(str(runtime_real / "scope-locks")))
+        return runtime_real, locks_real
+    state_real = Path(os.path.realpath(str(home / ".local" / "state" / "governed-cli-autoloop")))
+    locks_real = Path(os.path.realpath(str(state_real / "runtime" / "scope-locks")))
+    return state_real, locks_real
+
+
+def _path_hits_scope_locks(candidate: Path, state_real: Path, locks_real: Path) -> bool:
+    if candidate == locks_real or locks_real in candidate.parents:
+        return True
+    if candidate == state_real or (state_real in candidate.parents and candidate in locks_real.parents):
+        return True
+    return False
+
+
+def _token_targets_scope_locks(tok: str, state_real: Path, locks_real: Path) -> bool:
+    if not tok:
+        return False
+    if "scope-locks" in tok:
+        return True
+    if "governed-cli-autoloop" not in tok and str(state_real) not in tok and state_real.name not in tok:
+        return False
+    cleaned = tok.strip("\"'")
+    probe = re.sub(r"/\*+$", "", cleaned)
+    home = _resolve_home()
+    expanded = _expand_path(probe, home)
+    if expanded.is_absolute():
+        p = Path(os.path.realpath(str(expanded)))
+        if _path_hits_scope_locks(p, state_real, locks_real):
+            return True
+    tail = probe.rstrip("/").rsplit("/", 1)[-1]
+    if tail in ("scope-locks", "runtime", "governed-cli-autoloop", state_real.name, ".", ".."):
+        return True
+    return False
+
+
+def _unwrap_command(tokens: list[str]) -> tuple[dict[str, str], str | None, list[str], list[str]]:
+    """Strip env assignments & wrappers (env/nice/command/time/nohup), expanding `env -S` and capturing `env -C`."""
+    env_vars: dict[str, str] = {}
+    chdir_targets: list[str] = []
+    work = list(tokens)
+    idx = 0
+    expansions = 0
+
+    while idx < len(work):
+        tok = work[idx]
+        if ENV_ASSIGN_RE.match(tok):
+            k, v = tok.split("=", 1)
+            env_vars[k] = v
+            idx += 1
+            continue
+        exe_base = Path(tok).name
+        if exe_base in WRAPPER_PREFIXES:
+            val_flags = WRAPPER_VAL_FLAGS[exe_base]
+            idx += 1
+            while idx < len(work):
+                arg = work[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if exe_base == "env":
+                    if ENV_ASSIGN_RE.match(arg):
+                        k, v = arg.split("=", 1)
+                        env_vars[k] = v
+                        idx += 1
+                        continue
+                    # Explicitly expand `env -S` / `--split-string` (including combined short flags like `-iS`).
+                    split_val: str | None = None
+                    consumed = 0
+                    if arg in ("-S", "--split-string"):
+                        if idx + 1 >= len(work):
+                            return env_vars, "-unparseable-env-S", [], chdir_targets
+                        split_val = work[idx + 1]
+                        consumed = 2
+                    elif arg.startswith("--split-string="):
+                        split_val = arg.split("=", 1)[1]
+                        consumed = 1
+                    elif arg.startswith("-") and not arg.startswith("--") and "S" in arg[1:]:
+                        pos_s = arg.index("S", 1)
+                        tail_s = arg[pos_s + 1 :]
+                        if tail_s:
+                            split_val = tail_s
+                            consumed = 1
+                        elif idx + 1 < len(work):
+                            split_val = work[idx + 1]
+                            consumed = 2
+                        else:
+                            return env_vars, "-unparseable-env-S", [], chdir_targets
+                    if split_val is not None:
+                        expansions += 1
+                        if expansions > 8:
+                            return env_vars, "-unparseable-env-S", [], chdir_targets
+                        try:
+                            expanded_parts = shlex.split(split_val)
+                        except ValueError:
+                            return env_vars, "-unparseable-env-S", [], chdir_targets
+                        if not expanded_parts:
+                            return env_vars, "-unparseable-env-S", [], chdir_targets
+                        work = work[:idx] + expanded_parts + work[idx + consumed :]
+                        continue
+                    # Explicitly record `env -C` / `--chdir` (including combined short flags like `-iC`).
+                    if arg in ("-C", "--chdir"):
+                        if idx + 1 < len(work):
+                            chdir_targets.append(work[idx + 1])
+                            idx += 2
+                            continue
+                        return env_vars, "-unparseable-env-C", [], chdir_targets
+                    if arg.startswith("--chdir="):
+                        chdir_targets.append(arg.split("=", 1)[1])
+                        idx += 1
+                        continue
+                    if arg.startswith("-") and not arg.startswith("--") and "C" in arg[1:]:
+                        pos_c = arg.index("C", 1)
+                        tail_c = arg[pos_c + 1 :]
+                        if tail_c:
+                            chdir_targets.append(tail_c)
+                            idx += 1
+                            continue
+                        if idx + 1 < len(work):
+                            chdir_targets.append(work[idx + 1])
+                            idx += 2
+                            continue
+                        return env_vars, "-unparseable-env-C", [], chdir_targets
+                if arg in val_flags:
+                    idx += 2
+                    continue
+                if arg.startswith("-") and len(arg) > 1:
+                    idx += 1
+                    continue
+                break
+            continue
+        break
+    if idx >= len(work):
+        return env_vars, None, [], chdir_targets
+    return env_vars, work[idx], work[idx + 1 :], chdir_targets
+
+
+def _path_has_marker(path: Path, markers: list[str]) -> bool:
+    norm_markers = [m.strip().lower() for m in markers if isinstance(m, str) and m.strip()]
+    if not norm_markers:
+        return False
+    for part in path.parts:
+        low = part.lower()
+        for m in norm_markers:
+            if low == m or low.startswith((f"{m}-", f"{m}_")):
+                return True
+    return False
+
+
+def _git_common_dir_has_marker(target_path: Path, markers: list[str]) -> bool:
+    cur = target_path if target_path.is_dir() else target_path.parent
+    for _ in range(12):
+        git_marker = cur / ".git"
+        if git_marker.is_file():
+            try:
+                txt = git_marker.read_text(encoding="utf-8", errors="ignore").strip()
+                if txt.lower().startswith("gitdir:"):
+                    gd = Path(txt.split(":", 1)[1].strip())
+                    if not gd.is_absolute():
+                        gd = (cur / gd).resolve()
+                    if _path_has_marker(gd, markers):
+                        return True
+                    common_file = gd / "commondir"
+                    if common_file.is_file():
+                        cd = Path(common_file.read_text(encoding="utf-8", errors="ignore").strip())
+                        if not cd.is_absolute():
+                            cd = (gd / cd).resolve()
+                        if _path_has_marker(cd, markers):
+                            return True
+            except OSError:
+                return False
+            return False
+        if git_marker.is_dir():
+            return _path_has_marker(cur, markers)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _is_forbidden_process_doc(
+    target_path: Path, forbidden_basenames: frozenset[str], forbidden_docs_subdirs: frozenset[str]
+) -> bool:
+    name_low = target_path.name.lower()
+    if name_low in forbidden_basenames or (name_low.startswith("handoff-") and name_low.endswith(".md")):
+        return True
+    parts_low = [p.lower() for p in target_path.parts]
+    for idx in range(len(parts_low) - 1):
+        if parts_low[idx] == "docs" and parts_low[idx + 1] in forbidden_docs_subdirs:
+            return True
+    return False
+
+
+def _is_workbench_distill_target(resolved: Path, wb_root: Path, prefixes: list[tuple[str, ...]]) -> bool:
+    try:
+        rel_parts = resolved.relative_to(wb_root).parts
+    except ValueError:
+        return False
+    low_parts = tuple(p.lower() for p in rel_parts)
+    return any(low_parts[: len(prefix)] == prefix for prefix in prefixes)
+
+
+def _cwd_allowed_for_workbench(cwd: str, wb_cfg: dict[str, Any], home: Path) -> bool:
+    if not cwd or not cwd.strip():
+        return True
+    cpath = Path(os.path.realpath(str(_expand_path(cwd, home))))
+    markers = wb_cfg.get("allowed_repo_markers") or []
+    if _path_has_marker(cpath, markers) or _git_common_dir_has_marker(cpath, markers):
+        return True
+    wb_root = wb_cfg["wb_root_real"]
+    vault_raw = str(wb_cfg.get("vault_root") or "").strip()
+    if vault_raw:
+        vault_root = Path(os.path.realpath(str(_expand_path(vault_raw, home))))
+        if cpath == vault_root:
+            return True
+    return cpath == wb_root or wb_root in cpath.parents
+
+
+def _parse_workbench_cfg(policy: dict[str, Any], home: Path) -> dict[str, Any] | None:
+    wb = policy.get("workbench_isolation")
+    if not isinstance(wb, dict) or not wb.get("enabled", False):
+        return None
+    wb_root_raw = str(wb.get("workbench_root") or "").strip()
+    if not wb_root_raw:
+        return None
+    raw_prefixes = wb.get("distill_rel_prefixes") or [
+        ["docs", "learning-candidates"],
+        ["docs", "engineering-invariants.md"],
+        ["docs", "req"],
+        ["invariants"],
+        ["memory", "archive"],
+    ]
+    prefixes: list[tuple[str, ...]] = []
+    for entry in raw_prefixes:
+        if isinstance(entry, list) and entry:
+            prefixes.append(tuple(str(x).lower() for x in entry))
+    return {
+        "vault_root": str(wb.get("vault_root") or ""),
+        "workbench_root": wb_root_raw,
+        "wb_root_real": Path(os.path.realpath(str(_expand_path(wb_root_raw, home)))),
+        "allowed_repo_markers": list(wb.get("allowed_repo_markers") or []),
+        "daily_kb_targets": [str(x) for x in (wb.get("daily_kb_targets") or [])],
+        "distill_prefixes": prefixes,
+        "bypass_env": str(wb.get("bypass_env") or "HARNESS_ALLOW_CROSS_WORKBENCH"),
+    }
+
+
+def _check_single_write_path(resolved: Path, cwd: str, policy: dict[str, Any], home: Path) -> dict[str, str] | None:
+    _, locks_root = _autoloop_state_dirs()
+    if resolved == locks_root or locks_root in resolved.parents:
+        return _deny(
+            f"Blocked by harness-guard: direct modification of autoloop scope-lock ({resolved}) is prohibited; "
+            "request explicit user approval and run `autoloop_ctl.py update-scope --req <path> --confirm-reason <reason>`."
+        )
+
+    wb_cfg = _parse_workbench_cfg(policy, home)
+    if wb_cfg and _is_workbench_distill_target(resolved, wb_cfg["wb_root_real"], wb_cfg["distill_prefixes"]):
+        bypass_env = wb_cfg["bypass_env"]
+        if os.environ.get(bypass_env, "0") != "1" and not _cwd_allowed_for_workbench(cwd, wb_cfg, home):
+            targets = ", ".join(wb_cfg["daily_kb_targets"]) or "your general knowledge base"
+            return _deny(
+                f"Blocked by harness-guard: cwd ({cwd}) is outside allowed repositories for workbench ({resolved}). "
+                f"Write general engineering notes to {targets} (or set {bypass_env}=1 to override explicitly)."
+            )
+
+    for repo_rule in policy.get("protected_repos") or []:
+        if not isinstance(repo_rule, dict) or repo_rule.get("enabled", True) is False:
+            continue
+        markers = repo_rule.get("dir_markers") or []
+        if not markers:
+            continue
+        redirect_raw = str(repo_rule.get("redirect_workbench") or "").strip()
+        if redirect_raw:
+            redirect_real = Path(os.path.realpath(str(_expand_path(redirect_raw, home))))
+            if resolved == redirect_real or redirect_real in resolved.parents:
+                continue
+        basenames = frozenset(
+            str(x).lower() for x in (repo_rule.get("forbidden_basenames") or DEFAULT_FORBIDDEN_BASENAMES)
+        )
+        subdirs = frozenset(
+            str(x).lower() for x in (repo_rule.get("forbidden_docs_subdirs") or DEFAULT_FORBIDDEN_DOCS_SUBDIRS)
+        )
+        if not _is_forbidden_process_doc(resolved, basenames, subdirs):
+            continue
+        if _path_has_marker(resolved, markers) or _git_common_dir_has_marker(resolved, markers):
+            redirect = redirect_raw or "an external workbench directory"
+            repo_name = str(repo_rule.get("name") or markers[0])
+            return _deny(
+                f"Blocked by harness-guard: writing AI rule/process docs into protected repo `{repo_name}` ({resolved}) is prohibited. "
+                f"Redirect to: {redirect}"
+            )
+    return None
+
+
+def check_write_target(args: dict[str, Any], cwd: str, policy: dict[str, Any]) -> dict[str, str]:
+    # Check EVERY provided path key to prevent parameter smuggling across Path/AbsolutePath/TargetFile/path.
+    raw_targets: list[str] = []
+    for key in ("Path", "AbsolutePath", "TargetFile", "path"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_targets.append(val.strip())
+    if not raw_targets:
+        return _allow()
+
+    home = _resolve_home()
+    for raw_target in raw_targets:
+        p = _expand_path(raw_target, home)
+        if not p.is_absolute() and cwd:
+            p = _expand_path(cwd, home) / p
+        resolved = Path(os.path.realpath(str(p)))
+        denied = _check_single_write_path(resolved, cwd, policy, home)
+        if denied is not None:
+            return denied
+
+    return _allow()
+
+
+def _split_shell_segments(command: str) -> list[list[str]]:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&()\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = False
+    lexer.wordchars += ":"
+    lexer.commenters = "#"
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return []
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in SHELL_SEPARATORS or (tok and set(tok) <= set(";|&()\n")):
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _is_safe_python_json_tool(rest: list[str]) -> bool:
+    """Allow `python3 -m json.tool <infile>` strictly read-only (at most 1 positional arg, no outfile)."""
+    if len(rest) < 2 or rest[0] != "-m" or rest[1] != "json.tool":
+        return False
+    pos_args: list[str] = []
+    i = 2
+    while i < len(rest):
+        tok = rest[i]
+        if tok in JSON_TOOL_BOOL_FLAGS:
+            i += 1
+            continue
+        if tok in JSON_TOOL_VAL_FLAGS:
+            i += 2
+            continue
+        if any(tok.startswith(f"{f}=") for f in JSON_TOOL_VAL_FLAGS):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return False
+        pos_args.append(tok)
+        i += 1
+    return len(pos_args) <= 1
+
+
+def _is_safe_python_scope_cmd(rest: list[str]) -> bool:
+    """Default-deny allowlist: only known safe flags + `autoloop_ctl.py` or read-only `-m json.tool <infile>`."""
+    idx = 0
+    while idx < len(rest) and rest[idx] in SAFE_PYTHON_FLAGS:
+        idx += 1
+    rem = rest[idx:]
+    if not rem:
+        return False
+    if _is_safe_python_json_tool(rem):
+        return True
+    first = rem[0]
+    if first.startswith("-"):
+        return False
+    return Path(first).name == "autoloop_ctl.py"
+
+
+def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | None:
+    home = _resolve_home()
+    state_real, locks_real = _autoloop_state_dirs()
+    cwd_in_protected = False
+    if cwd and cwd.strip():
+        cwd_real = Path(os.path.realpath(str(_expand_path(cwd, home))))
+        cwd_in_protected = _path_hits_scope_locks(cwd_real, state_real, locks_real)
+    markers = ("scope-locks", "governed-cli-autoloop", str(state_real), str(locks_real))
+    if not cwd_in_protected and not any(m and m in cmd_text for m in markers):
+        return None
+
+    deny_msg = (
+        "Blocked by harness-guard: direct shell tampering or deletion of `scope-locks/` is prohibited; "
+        "use `autoloop_ctl.py update-scope --req <path> --confirm-reason <reason>`."
+    )
+
+    lexer = shlex.shlex(cmd_text, posix=True, punctuation_chars=";|&()\n<>")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return _deny(deny_msg)
+
+    segments: list[tuple[str, list[str]]] = []
+    cur: list[str] = []
+    prev_sep = ""
+    for tok in tokens:
+        if tok in SHELL_SEPARATORS or (tok and set(tok) <= set(";|&()\n")):
+            if cur:
+                segments.append((prev_sep, cur))
+                cur = []
+            prev_sep = tok
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append((prev_sep, cur))
+
+    pipe_tainted = False
+    cd_tainted = cwd_in_protected
+    for sep, seg in segments:
+        if sep != "|":
+            pipe_tainted = False
+
+        cmd_tokens: list[str] = []
+        i = 0
+        while i < len(seg):
+            tok = seg[i]
+            if "`" in tok and (cd_tainted or _token_targets_scope_locks(tok, state_real, locks_real)):
+                return _deny(deny_msg)
+            if tok in REDIRECT_OPS:
+                if i + 1 < len(seg):
+                    nxt = seg[i + 1]
+                    if (cd_tainted and not _expand_path(nxt, home).is_absolute()) or _token_targets_scope_locks(
+                        nxt, state_real, locks_real
+                    ):
+                        return _deny(deny_msg)
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if tok.endswith((">", ">>")) and tok[:-1].isdigit():
+                if i + 1 < len(seg):
+                    nxt = seg[i + 1]
+                    if (cd_tainted and not _expand_path(nxt, home).is_absolute()) or _token_targets_scope_locks(
+                        nxt, state_real, locks_real
+                    ):
+                        return _deny(deny_msg)
+                    i += 2
+                    continue
+                i += 1
+                continue
+            cmd_tokens.append(tok)
+            i += 1
+
+        _, raw_exe, rest, chdir_targets = _unwrap_command(cmd_tokens)
+        seg_cd_tainted = cd_tainted or any(
+            _token_targets_scope_locks(d, state_real, locks_real) for d in chdir_targets
+        )
+        all_seg_tokens = [*seg, *([raw_exe] if raw_exe else []), *rest]
+        seg_touches = seg_cd_tainted or any(
+            _token_targets_scope_locks(t, state_real, locks_real) for t in all_seg_tokens
+        )
+
+        if not raw_exe:
+            if seg_touches:
+                return _deny(deny_msg)
+            continue
+        exe_name = Path(raw_exe).name
+
+        if exe_name in ("cd", "pushd"):
+            target_dir = next((a for a in rest if not a.startswith("-")), "")
+            cd_tainted = bool(target_dir and _token_targets_scope_locks(target_dir, state_real, locks_real))
+            continue
+
+        if pipe_tainted and (exe_name in SCOPE_LOCKS_PIPE_SINKS or PYTHON_EXE_RE.match(exe_name)):
+            return _deny(deny_msg)
+        if not seg_touches:
+            continue
+        pipe_tainted = True
+
+        if raw_exe.startswith("-"):
+            return _deny(deny_msg)
+
+        if exe_name == "autoloop_ctl.py":
+            continue
+        if PYTHON_EXE_RE.match(exe_name):
+            if _is_safe_python_scope_cmd(rest):
+                continue
+            return _deny(deny_msg)
+        if exe_name == "sed":
+            if any(a == "-i" or a.startswith("-i") or a.startswith("--in-place") for a in rest):
+                return _deny(deny_msg)
+            continue
+        if exe_name == "cp":
+            def _cp_dest_is_locked(dest: str) -> bool:
+                if _token_targets_scope_locks(dest, state_real, locks_real):
+                    return True
+                return seg_cd_tainted and not _expand_path(dest, home).is_absolute()
+
+            pos_args: list[str] = []
+            j = 0
+            while j < len(rest):
+                a = rest[j]
+                if a in ("-t", "--target-directory"):
+                    if j + 1 < len(rest) and _cp_dest_is_locked(rest[j + 1]):
+                        return _deny(deny_msg)
+                    j += 2
+                    continue
+                if a.startswith("--target-directory="):
+                    if _cp_dest_is_locked(a.split("=", 1)[1]):
+                        return _deny(deny_msg)
+                    j += 1
+                    continue
+                if not a.startswith("-"):
+                    pos_args.append(a)
+                j += 1
+            if pos_args and _cp_dest_is_locked(pos_args[-1]):
+                return _deny(deny_msg)
+            continue
+        if exe_name in SCOPE_LOCKS_ALWAYS_MUTATE_EXES:
+            return _deny(deny_msg)
+    return None
+
+
+def _is_obsidian_write_subcommand(subcmd: str) -> bool:
+    low = subcmd.strip().lower()
+    return low in OBSIDIAN_WRITE_SUBCOMMANDS or any(low.endswith(sfx) for sfx in OBSIDIAN_WRITE_SUFFIXES)
+
+
+def _obsidian_arg_targets_workbench(val: str, wb_cfg: dict[str, Any], home: Path) -> bool:
+    cleaned = val.strip().strip("\"'")
+    if not cleaned:
+        return False
+    norm = cleaned.replace("\\", "/").strip("/")
+    p = _expand_path(cleaned, home)
+    if p.is_absolute():
+        if _is_workbench_distill_target(
+            Path(os.path.realpath(str(p))), wb_cfg["wb_root_real"], wb_cfg["distill_prefixes"]
+        ):
+            return True
+    elif wb_cfg["vault_root"]:
+        vault_root = _expand_path(wb_cfg["vault_root"], home)
+        candidate = Path(os.path.realpath(str(vault_root / norm)))
+        if _is_workbench_distill_target(candidate, wb_cfg["wb_root_real"], wb_cfg["distill_prefixes"]):
+            return True
+    wb_name = wb_cfg["wb_root_real"].name
+    if wb_name and wb_name in norm:
+        after = norm.split(wb_name, 1)[1].lstrip("/").lower()
+        parts = tuple(seg for seg in after.split("/") if seg)
+        if any(parts[: len(prefix)] == prefix for prefix in wb_cfg["distill_prefixes"]):
+            return True
+    return False
+
+
+def _check_obsidian_cli_cross_write(
+    rest: list[str], cwd: str, wb_cfg: dict[str, Any], env_vars: dict[str, str], home: Path
+) -> dict[str, str] | None:
+    bypass_env = wb_cfg["bypass_env"]
+    if env_vars.get(bypass_env) == "1" or os.environ.get(bypass_env, "0") == "1":
+        return None
+    if _cwd_allowed_for_workbench(cwd, wb_cfg, home):
+        return None
+    idx = 0
+    if idx < len(rest) and rest[idx].lower().startswith("vault="):
+        idx += 1
+    if idx >= len(rest):
+        return None
+    subcmd = rest[idx]
+    if not _is_obsidian_write_subcommand(subcmd):
+        return None
+    for tok in rest[idx + 1 :]:
+        candidate = tok.split("=", 1)[1] if "=" in tok else tok
+        if _obsidian_arg_targets_workbench(candidate, wb_cfg, home):
+            targets = ", ".join(wb_cfg["daily_kb_targets"]) or "your general knowledge base"
+            return _deny(
+                f"Blocked by harness-guard: cwd ({cwd}) cannot write to workbench via `obsidian {subcmd}` ({candidate}). "
+                f"Write general notes to {targets} (or set {bypass_env}=1)."
+            )
+    return None
+
+
+def _arg_matches_required_flag(arg: str, flag: str) -> bool:
+    if arg == flag:
+        return True
+    if flag.startswith("--"):
+        return arg.startswith(f"{flag}=")
+    # Short single-letter flag (e.g. `-s`): accept inline path (`-s/path`, `-s~/...`, `-s./...`)
+    # without matching unrelated flags like `-strict`.
+    if len(flag) == 2 and flag.startswith("-"):
+        return arg.startswith((f"{flag}/", f"{flag}~", f"{flag}.", f"{flag}="))
+    return False
+
+
+def check_shell_command(args: dict[str, Any], cwd: str, policy: dict[str, Any]) -> dict[str, str]:
+    cmd_text = None
+    for key in ("CommandLine", "command", "cmd"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            cmd_text = val.strip()
+            break
+    if not cmd_text:
+        return _allow()
+
+    eff_cwd = str(args.get("Cwd") or args.get("cwd") or cwd or "")
+    lock_verdict = _check_scope_locks_shell(cmd_text, eff_cwd)
+    if lock_verdict is not None:
+        return lock_verdict
+
+    home = _resolve_home()
+    wb_cfg = _parse_workbench_cfg(policy, home)
+    build_rules = [
+        r for r in (policy.get("required_build_tools") or []) if isinstance(r, dict) and r.get("enabled", True) is not False
+    ]
+    blocked_rules = [
+        r for r in (policy.get("blocked_commands") or []) if isinstance(r, dict) and r.get("enabled", True) is not False
+    ]
+
+    for seg in _split_shell_segments(cmd_text):
+        env_vars, exe, rest, _ = _unwrap_command(seg)
+        if not exe:
+            continue
+
+        exe_name = Path(exe).name
+        exe_expanded = str(_expand_path(exe, home))
+
+        for rule in build_rules:
+            bare_exe = str(rule.get("bare_exe") or "").strip()
+            req_bin_raw = str(rule.get("required_bin") or "").strip()
+            req_bin = str(_expand_path(req_bin_raw, home)) if req_bin_raw else ""
+            req_flags = [str(f) for f in (rule.get("required_flags") or []) if str(f).strip()]
+            bypass_env = str(rule.get("bypass_env") or "").strip()
+            hint = str(rule.get("hint") or req_bin_raw or bare_exe)
+            bypassed = bool(bypass_env and (env_vars.get(bypass_env) == "1" or os.environ.get(bypass_env) == "1"))
+            if bypassed:
+                continue
+
+            is_required_bin = bool(req_bin and exe_expanded == req_bin)
+            if bare_exe and exe_name == bare_exe and not is_required_bin:
+                return _deny(
+                    f"Blocked by harness-guard: `{exe}` is not the pinned `{bare_exe}` binary. Use `{hint}`."
+                )
+            if is_required_bin and req_flags:
+                if not any(flag in ("-v", "--version", "-h", "--help") for flag in rest):
+                    has_flag = any(
+                        _arg_matches_required_flag(a, f) for a in rest for f in req_flags
+                    )
+                    if not has_flag:
+                        return _deny(
+                            f"Blocked by harness-guard: `{req_bin_raw}` is missing required flag ({' / '.join(req_flags)}). "
+                            f"Use `{hint}`."
+                        )
+
+        for rule in blocked_rules:
+            target_exe = str(rule.get("exe") or "").strip()
+            with_any = [str(a) for a in (rule.get("with_any_args") or [])]
+            if target_exe and exe_name == target_exe:
+                if not with_any or any(a in with_any for a in rest):
+                    reason = str(rule.get("reason") or f"Blocked command `{target_exe}` by harness-policy.json.")
+                    return _deny(f"Blocked by harness-guard: {reason}")
+
+        if wb_cfg and exe_name.lower() in OBSIDIAN_CLI_BINS:
+            denied = _check_obsidian_cli_cross_write(rest, eff_cwd, wb_cfg, env_vars, home)
+            if denied is not None:
+                return denied
+
+    return _allow()
+
+
+def evaluate(raw: str, policy: dict[str, Any] | None = None) -> dict[str, str]:
+    if os.environ.get("AGY_READONLY_REVIEW", "0") == "1":
+        return _allow()
+    if os.environ.get("HARNESS_GUARD_BYPASS", "0") == "1":
+        return _allow()
+    if not raw or not raw.strip():
+        return _allow()
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return _allow()
+    if not isinstance(data, dict):
+        return _allow()
+
+    tool = data.get("toolCall")
+    if not isinstance(tool, dict):
+        return _allow()
+    name = (tool.get("name") or "").strip().lower() if isinstance(tool.get("name"), str) else ""
+    args = tool.get("args") if isinstance(tool.get("args"), dict) else {}
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+    eff_policy = policy if policy is not None else load_policy()
+
+    if name in WRITE_TOOLS:
+        return check_write_target(args, cwd, eff_policy)
+    if name in SHELL_TOOLS:
+        return check_shell_command(args, cwd, eff_policy)
+    return _allow()
+
+
+def main() -> int:
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    try:
+        res = evaluate(raw)
+    except Exception:
+        res = _allow()
+    sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

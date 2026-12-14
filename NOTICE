@@ -1,0 +1,12 @@
+AGY Harness 2.0 (agy-harness)
+Copyright (c) 2026 elvis
+
+Third-Party Components and Notices:
+
+1. `skills/deep-research/SKILL.md`
+   Adapted for Simplified Chinese output from Google Gemini `google-gemini/demolab`
+   (`skills/deep-research/SKILL.md`, v1.0.0).
+   Upstream repository: https://github.com/google-gemini/demolab
+   License: Apache License, Version 2.0 (full text included at `skills/deep-research/LICENSE`).
+   Modifications: Translated/adapted workflow prose and output formatting rules to Simplified Chinese
+   and added explicit untrusted-data boundary guidance.

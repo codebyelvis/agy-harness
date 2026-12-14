@@ -1,0 +1,61 @@
+{
+  "_comment": "Optional machine-local L0 PreToolUse guard policy. All sample rules default to enabled=false so --with-policy is safe out of the box; flip enabled to true after customizing paths.",
+  "protected_repos": [
+    {
+      "enabled": false,
+      "name": "example-backend",
+      "dir_markers": ["example-backend"],
+      "redirect_workbench": "~/notes/workbenches/example-backend",
+      "forbidden_basenames": [
+        "agents.md",
+        "claude.md",
+        "gemini.md",
+        "handoff.md",
+        "engineering-invariants.md"
+      ],
+      "forbidden_docs_subdirs": [
+        "req",
+        "learning-candidates",
+        "review",
+        "agent-collab",
+        "design"
+      ]
+    }
+  ],
+  "workbench_isolation": {
+    "enabled": false,
+    "vault_root": "~/notes",
+    "workbench_root": "~/notes/workbenches/example-backend",
+    "allowed_repo_markers": ["example-backend"],
+    "daily_kb_targets": [
+      "~/notes/engineering",
+      "~/notes/sessions"
+    ],
+    "distill_rel_prefixes": [
+      ["docs", "learning-candidates"],
+      ["docs", "engineering-invariants.md"],
+      ["docs", "req"],
+      ["invariants"],
+      ["memory", "archive"]
+    ],
+    "bypass_env": "HARNESS_ALLOW_CROSS_WORKBENCH"
+  },
+  "required_build_tools": [
+    {
+      "enabled": false,
+      "bare_exe": "mvn",
+      "required_bin": "/opt/maven/bin/mvn",
+      "required_flags": ["-s", "--settings"],
+      "bypass_env": "HARNESS_ALLOW_SYSTEM_MVN",
+      "hint": "/opt/maven/bin/mvn -s ~/.m2/settings.xml <goals>"
+    }
+  ],
+  "blocked_commands": [
+    {
+      "enabled": false,
+      "exe": "pi",
+      "with_any_args": ["-p", "--print"],
+      "reason": "Dormant `pi -p` review channel is disabled; use `~/.gemini/antigravity-cli/bin/agy-readonly-review` instead."
+    }
+  ]
+}

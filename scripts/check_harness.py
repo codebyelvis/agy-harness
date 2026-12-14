@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""AGY Harness 2.0 self-check & anti-bloat budget gate.
+
+Author: elvis
+Supports two modes:
+1. Default runtime check (`--home <dir>`, default `$HOME`):
+   - L1 GEMINI.md byte budget hard ceiling (<= 3,500 bytes, zero retired residue).
+   - L0 hooks.json integrity (readonly-review-guard + harness-guard active) & agy-readonly-review SHA-256 check.
+   - models.json well-formed model spec validation.
+   - AGY skill discovery directories clean: 5 orthogonal core skills linked cleanly, no dangling symlinks.
+2. Repository check (`--repo-check`):
+   - Validates this repository's shipped templates, models.json, PINNED_SHA256 consistency,
+     hook permissions, and all 5 SKILL.md frontmatters without touching $HOME.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+GEMINI_MD_BYTE_LIMIT = 3500
+REQUIRED_CORE_SKILLS = (
+    "autoloop",
+    "spec-lite",
+    "deep-probe",
+    "deep-research",
+    "handoff-new-window",
+)
+HARNESS_ONLY_SKILLS = frozenset({
+    "autoloop",
+    "spec-lite",
+    "deep-probe",
+    "handoff-new-window",
+})
+RETIRED_SKILLS = frozenset({
+    "openspec-superpower-change",
+    "codex-brief-antigravity-review",
+    "gemini-pro-speed",
+    "grok-cc",
+})
+FORBIDDEN_RESIDUE = (
+    "CROSS_CLI_GOVERNANCE_BEGIN",
+    "[CCG-001]",
+    "[CCG-014]",
+    "pi -p",
+    "grok-cc",
+)
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _is_valid_model_spec(val: object) -> bool:
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    if not s or s.startswith("-") or "\x00" in s or any(ch.isspace() or ord(ch) < 32 for ch in s):
+        return False
+    return True
+
+
+def _command_matches_path(raw_cmd: object, expected: Path, home: Path) -> bool:
+    if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+        return False
+    expanded = raw_cmd.strip().replace("$HOME", str(home))
+    if expanded.startswith("~/"):
+        expanded = str(home / expanded[2:])
+    return Path(expanded).resolve() == expected.resolve()
+
+
+def _load_python_script(mod_name: str, script_path: Path):
+    loader = importlib.machinery.SourceFileLoader(mod_name, str(script_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def check_l1_constitution(gemini_md: Path) -> tuple[list[str], int]:
+    errs: list[str] = []
+    if not gemini_md.is_file():
+        return [f"Missing {gemini_md}"], 0
+    raw = gemini_md.read_bytes()
+    size = len(raw)
+    if size > GEMINI_MD_BYTE_LIMIT:
+        errs.append(
+            f"{gemini_md} exceeds hard byte ceiling: {size} B > {GEMINI_MD_BYTE_LIMIT} B "
+            "(one-in, one-out: prune prose or move constraint into L0 hook/code)"
+        )
+    text = raw.decode("utf-8")
+    for token in FORBIDDEN_RESIDUE:
+        if token in text:
+            errs.append(f"{gemini_md} contains retired residue token: {token!r}")
+    return errs, size
+
+
+def check_models_config(models_json: Path) -> list[str]:
+    errs: list[str] = []
+    if not models_json.is_file():
+        return [f"Missing {models_json}"]
+    try:
+        cfg = json.loads(models_json.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"Invalid {models_json}: {exc}"]
+    if not isinstance(cfg, dict):
+        return [f"{models_json}: root must be a JSON object"]
+    for key in ("fast", "fast_escalated", "pre_mr", "fallback"):
+        val = cfg.get(key)
+        if not _is_valid_model_spec(val):
+            errs.append(f"{models_json}: missing or invalid model spec for {key!r}: {val!r}")
+    if "manual_default" in cfg and not _is_valid_model_spec(cfg.get("manual_default")):
+        errs.append(f"{models_json}: invalid model spec for 'manual_default': {cfg.get('manual_default')!r}")
+    if "manual_override_effort" in cfg and not isinstance(cfg.get("manual_override_effort"), bool):
+        errs.append(f"{models_json}: 'manual_override_effort' must be a boolean")
+    return errs
+
+
+def check_skill_frontmatter(skill_md: Path, expected_name: str) -> list[str]:
+    errs: list[str] = []
+    if not skill_md.is_file():
+        return [f"Missing SKILL.md: {skill_md}"]
+    text = skill_md.read_text(encoding="utf-8")
+    if not text.startswith("---\n"):
+        return [f"Missing YAML frontmatter start in {skill_md}"]
+    end = text.find("\n---\n", 4)
+    if end == -1:
+        return [f"Unterminated YAML frontmatter in {skill_md}"]
+    fm = text[4:end]
+    name_m = re.search(r"^name:\s*([A-Za-z0-9._-]+)\s*$", fm, re.MULTILINE)
+    desc_m = re.search(r"^description:\s*\S+", fm, re.MULTILINE)
+    if not name_m:
+        errs.append(f"Missing frontmatter `name` in {skill_md}")
+    elif name_m.group(1) != expected_name:
+        errs.append(f"Frontmatter name mismatch in {skill_md}: {name_m.group(1)!r} != {expected_name!r}")
+    if not desc_m:
+        errs.append(f"Missing frontmatter `description` in {skill_md}")
+    return errs
+
+
+def check_runtime_home(home: Path) -> tuple[list[str], int]:
+    errs: list[str] = []
+    gemini_md = home / ".gemini" / "GEMINI.md"
+    hooks_json = home / ".gemini" / "config" / "hooks.json"
+    agy_review_bin = home / ".gemini" / "antigravity-cli" / "bin" / "agy-readonly-review"
+    harness_root = home / ".gemini" / "harness"
+    models_json = harness_root / "config" / "models.json"
+    guard_script = harness_root / "hooks" / "harness-guard.py"
+
+    l1_errs, size = check_l1_constitution(gemini_md)
+    errs.extend(l1_errs)
+    errs.extend(check_models_config(models_json))
+
+    if not guard_script.is_file() or not os.access(guard_script, os.X_OK):
+        errs.append(f"L0 guard missing or non-executable: {guard_script}")
+    if not hooks_json.is_file():
+        errs.append(f"Missing hooks config: {hooks_json}")
+    else:
+        try:
+            hooks = json.loads(hooks_json.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errs.append(f"Invalid {hooks_json}: {exc}")
+            hooks = None
+        if hooks is not None and not isinstance(hooks, dict):
+            errs.append(f"Invalid {hooks_json}: root must be a JSON object")
+            hooks = None
+        if isinstance(hooks, dict):
+            hg = hooks.get("harness-guard")
+            if not isinstance(hg, dict) or hg.get("enabled", True) is False:
+                errs.append("harness-guard missing or disabled in hooks.json")
+            else:
+                pre = hg.get("PreToolUse") or []
+                found = any(
+                    isinstance(g, dict)
+                    and g.get("matcher") in ("*", "")
+                    and any(
+                        isinstance(h, dict) and _command_matches_path(h.get("command"), guard_script, home)
+                        for h in (g.get("hooks") or [])
+                    )
+                    for g in pre
+                )
+                if not found:
+                    errs.append(f"harness-guard PreToolUse wildcard handler mismatch in {hooks_json}")
+
+    if not agy_review_bin.is_file():
+        errs.append(f"Missing controlled review launcher: {agy_review_bin}")
+    elif not os.access(agy_review_bin, os.X_OK):
+        errs.append(f"Controlled review launcher is not executable: {agy_review_bin}")
+    else:
+        try:
+            mod = _load_python_script("agy_rr_runtime_check", agy_review_bin)
+            mod.check_global_integrity(home)
+        except BaseException as exc:
+            errs.append(f"agy-readonly-review global integrity failed: {exc}")
+
+    skill_roots = (
+        home / ".gemini" / "config" / "skills",
+        home / ".gemini" / "antigravity-cli" / "skills",
+    )
+    for root in skill_roots:
+        if not root.is_dir():
+            errs.append(f"Skill root missing: {root}")
+            continue
+        for entry in root.iterdir():
+            if entry.is_symlink() and not entry.exists():
+                errs.append(f"Dangling skill symlink: {entry} -> {os.readlink(entry)}")
+        for name in REQUIRED_CORE_SKILLS:
+            link = root / name
+            if not link.exists():
+                errs.append(f"Missing core skill {name} in {root}")
+                continue
+            errs.extend(check_skill_frontmatter(link / "SKILL.md", name))
+        for retired in RETIRED_SKILLS:
+            if (root / retired).exists() or (root / retired).is_symlink():
+                errs.append(f"Retired legacy skill still mounted in {root}: {retired}")
+
+    shared_root = home / ".agents" / "skills"
+    if shared_root.is_dir():
+        for entry in shared_root.iterdir():
+            if entry.is_symlink() and not entry.exists():
+                errs.append(f"Dangling shared skill symlink: {entry} -> {os.readlink(entry)}")
+        for name in sorted(HARNESS_ONLY_SKILLS):
+            if (shared_root / name).exists() or (shared_root / name).is_symlink():
+                errs.append(f"Harness-owned skill {name!r} should not be mounted in shared root {shared_root}")
+        for retired in sorted(RETIRED_SKILLS):
+            if (shared_root / retired).exists() or (shared_root / retired).is_symlink():
+                errs.append(f"Retired legacy skill still mounted in shared root {shared_root}: {retired}")
+
+    return errs, size
+
+
+def check_repo(repo_root: Path) -> tuple[list[str], int]:
+    errs: list[str] = []
+    l1_errs, size = check_l1_constitution(repo_root / "templates" / "GEMINI.md")
+    errs.extend(l1_errs)
+    errs.extend(check_models_config(repo_root / "config" / "models.json"))
+
+    for name in REQUIRED_CORE_SKILLS:
+        errs.extend(check_skill_frontmatter(repo_root / "skills" / name / "SKILL.md", name))
+
+    for exec_rel in (
+        "bin/agy-readonly-review",
+        "hooks/readonly-review-guard.sh",
+        "hooks/harness-guard.py",
+        "scripts/install.py",
+        "scripts/check_harness.py",
+        "scripts/check_privacy.py",
+        "scripts/ablation_bench.py",
+    ):
+        p = repo_root / exec_rel
+        if not p.is_file():
+            errs.append(f"Missing executable asset: {p}")
+        elif not os.access(p, os.X_OK):
+            errs.append(f"File is not executable (+x required): {p}")
+
+    launcher = repo_root / "bin" / "agy-readonly-review"
+    if launcher.is_file():
+        mod = _load_python_script("agy_rr_repo_check", launcher)
+        expected_map = {
+            "agent": repo_root / "agents" / "readonly-reviewer.md",
+            "settings": repo_root / "config" / "readonly-review-settings.json",
+            "guard": repo_root / "hooks" / "readonly-review-guard.sh",
+        }
+        for key, path in expected_map.items():
+            actual = _sha256_file(path)
+            pinned = mod.PINNED_SHA256.get(key)
+            if actual != pinned:
+                errs.append(f"PINNED_SHA256[{key!r}] mismatch in repo: pinned={pinned}, actual={actual} ({path})")
+
+    return errs, size
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="AGY Harness 2.0 mechanical self-check & budget gate.")
+    ap.add_argument("--home", default=str(Path.home()), help="Target home directory for runtime check")
+    ap.add_argument("--repo-check", action="store_true", help="Validate repository artifacts instead of $HOME")
+    args = ap.parse_args(argv)
+
+    if args.repo_check:
+        errors, size = check_repo(REPO_ROOT)
+        scope = "REPO"
+    else:
+        errors, size = check_runtime_home(Path(args.home).expanduser().resolve())
+        scope = "RUNTIME"
+
+    if errors:
+        print(f"HARNESS_CHECK [{scope}]: FAIL ({len(errors)} issue(s), GEMINI.md={size}/{GEMINI_MD_BYTE_LIMIT} B)")
+        for e in errors:
+            print(f"  - {e}")
+        return 1
+
+    print(
+        f"HARNESS_CHECK [{scope}]: PASS "
+        f"(GEMINI.md={size}/{GEMINI_MD_BYTE_LIMIT} B, L0 pins OK, models.json OK, 5 core skills OK)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

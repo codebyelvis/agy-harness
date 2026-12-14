@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Repository mechanical gate
+        run: python3 scripts/check_harness.py --repo-check
+      - name: Privacy and secret leak scan
+        run: python3 scripts/check_privacy.py
+      - name: Behavioral and isolated install test suite
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p "test_*.py" -v

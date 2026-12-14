@@ -1,0 +1,71 @@
+---
+name: autoloop
+description: 独立的一键式需求到验收全自动闭环（/autoloop）。自动匹配项目待办 docs/req/*.md（或从当前会话提炼需求与验收标准），完成边界内根因实现、隔离验证、独立只读 AGY 审查（模型路由实时读取 ~/.gemini/harness/config/models.json，支持热切换）与最多 2 轮自动返修闭环。触发词：/autoloop、$autoloop、autoloop闭环。
+---
+
+# `/autoloop` — 独立机械闭环引擎
+
+Author: elvis
+
+控制脚本：`CTL="$HOME/.gemini/harness/autoloop/autoloop_ctl.py"`（执行引擎推荐挂载自 [`codebyelvis/openspec-superpower-change`](https://github.com/codebyelvis/openspec-superpower-change)）
+模型路由配置：`~/.gemini/harness/config/models.json`（唯一实时真源，包含 `fast` / `fast_escalated` / `pre_mr` / `fallback` 档位，每次调用热加载）
+
+## 强制首步门禁
+
+只要本轮触发 `/autoloop`（含零参数调用，即便上一轮结尾停在切片汇报）：
+1. **首条工具调用必须**执行 `python3 "$CTL" match --cwd "$TARGET_CWD"`，严禁跳过直接裸读业务文件。
+2. **`$TARGET_CWD` 必须指向实际改代码的活跃目录或 Git Worktree**（若配置了受保护业务仓策略，过程需求文档自动落盘外部工作台，零污染源码仓）。
+3. **连续闭环推进**：本轮连续完成剩余已授权切片直至 `run` 拿到 `PASS`、触发 2 轮自动返修熔断或遇到真实权限/架构阻塞，不在切片间停下要求回复「继续」。
+
+## 执行流程
+
+### 1. 匹配或从当前会话自动提炼契约（`match` -> `init-req`）
+```bash
+python3 "$CTL" match --cwd "$TARGET_CWD"
+```
+- `"matched": true`：直接采用返回的 `req_path`、`verify_cmd` 与 `accept`（如有新增补充先更新文档）。
+- `"matched": false`（`DISTILL_FROM_CURRENT_SESSION`）：严禁停下让用户手写文档，立即从当前会话提炼 `slug`、`title`、`summary`、`cmd` 与可判定 `accept`，调用 `init-req` 落盘：
+  ```bash
+  python3 "$CTL" init-req \
+    --cwd "$TARGET_CWD" \
+    --slug "<slug>" \
+    --title "<需求标题>" \
+    --summary "<范围、目标文件与非目标>" \
+    --user-constraints "<用户原话硬约束，无则填 无>" \
+    --assumptions "<Agent 提炼默认假设，无则填 无>" \
+    --allowed-path "<可选相对 Git 顶层 glob，可重复>" \
+    --verify-mode "<可选 auto|real|unit>" \
+    --cmd "<确定性验证命令>" \
+    --accept "<可判定 Pass/Fail 验收标准>"
+  ```
+- `DISTILL_FROM_CURRENT_SESSION` 必须传 `--user-constraints` 与 `--assumptions`；已知修改文件范围时传 `--allowed-path`（落锁于 `STATE_ROOT/scope-locks/`，L0 Hook 禁止直接篡改；确需扩权须先获用户确认再调用 `python3 "$CTL" update-scope --req <path> --allowed-path ... --confirm-reason "<理由>"`）。
+- 若验收标准明确要求真实数据源/端到端/真机，或 `verify_mode: real`，`gov_runner.py` 将前置拦空壳/Mock 命令并后置核验 `REAL_CHAIN_EVIDENCE: VERIFIED`。
+- 仅当当前会话完全无需求上下文或存在核心方案实质歧义时，才集中提问 1 次。
+
+### 2. 职责边界内根因实现与本地快检
+- 严守任务边界不碰无关模块，但在当前职责内**拒绝创可贴式最小改动**：优先直击根因、消除同处死代码、遵守编码反膨胀 5 原则。
+- 本地先跑一次 `verify_cmd` 确认基础全绿。
+
+### 3. 后台隔离验证与独立只读审查（`run`）
+```bash
+# 日常闭环（按 models.json 的 fast 档位审查；触及 .sql/auth/security/permission/migration/mapper/dao/repository/connector（含 *Impl）或真实链路验收自动升格至 fast_escalated + 5 条条件猎杀清单）
+python3 "$CTL" run --cwd "$TARGET_CWD"
+
+# 提 MR 前严格预审（已获提交授权时先本地 git commit -F 不推送，自动走 models.json 的 pre_mr 档位 + 5 条条件猎杀清单 + commit 门禁）
+python3 "$CTL" run \
+  --cwd "$TARGET_CWD" \
+  --base-ref "origin/<target_branch>" \
+  --commit-msg-file /tmp/commit_msg.txt \
+  --review-profile pre-mr
+```
+（超长测试加 `--async` 后用 `python3 "$CTL" status <batch_id>` 查询；需要显式换模型可加 `--model <id>`。）
+
+### 4. 结果收敛与熔断
+- **`PASS`**：脚本自动标记需求 `status: passed`；输出精简交付摘要（需求文件、改动资产、验证退出码/计数、非空 `agent_assumptions`、审查报告路径），**严禁对已绿 Diff 自动追加精简/重构 pass**（重构须作为用户新请求切片重跑 `run`）。未获授权不执行额外 Git 写操作。
+- **`FAIL`**：先看 `failure_kind`、`failure_signature` 与 `report_path`：
+  - `setup_or_env_error`：修命令/环境，不改业务代码；
+  - `scope_violation`：撤回或迁回越界改动，严禁自行放宽 `allowed_paths`（确需扩权先获用户确认再走 `update-scope`）；
+  - `mock_only_verification`：补齐真实数据源/端到端实测命令与证据，不得用 Mock 冒充通过；
+  - 连续两次相同 `failure_signature`：立即熔断停机并汇报；
+  - 第 2 轮代码修复前必须执行一句 **`Attack the Premise`**（正面质疑并核查第 1 轮修复暗含的共享前提）；
+  - 最多自动返修 **2 轮**，超限或 `BLOCKED` 立即停止并汇报真实阻碍。

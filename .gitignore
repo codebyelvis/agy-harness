@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+.venv/
+venv/
+*.local.json
+*.local.md
+harness-policy.json
+config/harness-policy.json
+local/
+handoffs/
+reqs/

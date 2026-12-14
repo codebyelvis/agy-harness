@@ -1,0 +1,9 @@
+{
+  "_comment": "Author: elvis. Single source of truth for AGY Harness 2.0 reviewer model routing (hot-reloaded per invocation).",
+  "fast": "antigravity/gemini-4-neon:high",
+  "fast_escalated": "antigravity/claude-opus-5-5:high",
+  "pre_mr": "antigravity/claude-opus-5-5:high",
+  "fallback": "antigravity/gemini-4-neon:xhigh",
+  "manual_default": "antigravity/gemini-4-neon:high",
+  "manual_override_effort": false
+}

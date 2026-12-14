@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+# Author: elvis
+# Controlled launcher for headless read-only AGY review.
+# Enforces pinned global config digests, strict CLI flag allowlist (blocking --log-file, subcommands, and overrides),
+# common workspace agent shadowing checks, and PreToolUse default-deny allowlist guard.
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+from typing import NoReturn
+
+
+def _resolve_home() -> pathlib.Path:
+    raw = (os.environ.get("AGY_HARNESS_HOME") or "").strip()
+    if raw:
+        return pathlib.Path(raw).expanduser().resolve()
+    return pathlib.Path.home().resolve()
+
+
+def _resolve_paths(home: pathlib.Path | None = None) -> dict[str, pathlib.Path]:
+    root = (home or _resolve_home()).resolve()
+    return {
+        "agent": root / ".gemini" / "config" / "agents" / "readonly-reviewer.md",
+        "settings": root / ".gemini" / "antigravity-cli" / "readonly-review-settings.json",
+        "hooks": root / ".gemini" / "config" / "hooks.json",
+        "guard": root / ".gemini" / "config" / "hooks" / "readonly-review-guard.sh",
+        "models": root / ".gemini" / "harness" / "config" / "models.json",
+    }
+
+
+def _resolve_agy_bin(home: pathlib.Path | None = None) -> str:
+    env_bin = (os.environ.get("AGY_BIN") or "").strip()
+    if env_bin:
+        return env_bin
+    found = shutil.which("agy")
+    if found:
+        return found
+    root = (home or _resolve_home()).resolve()
+    return str(root / ".local" / "bin" / "agy")
+
+
+# Default pinned digests matching this repository's shipped read-only artifacts.
+# Refresh via `scripts/install.py --refresh-pins` if you intentionally customize any pinned file.
+PINNED_SHA256 = {
+    "agent": "2055d6f2a031b22c946c7f6ad68bb51cef6dea1017ac77f326b3f6d144d65a85",
+    "settings": "be902732b2508f8c6e95a6bc9ca4153e9dd024854f0a62d945c056ebbc331a95",
+    "guard": "faa6b76177d3eb0c1fba08bafed80ccd0735e05aad42e4025661f3c4ba1da7d0",
+}
+
+DEFAULT_EFFORT_MODELS = {
+    "low": "gemini-4-carbon-low",
+    "medium": "gemini-4-carbon-medium",
+    "high": "gemini-4-neon-high",
+    "xhigh": "gemini-4-neon-xhigh",
+    "max": "gemini-4-neon-xhigh",
+}
+DEFAULT_PRIMARY_MODEL = "gemini-4-neon-high"
+DEFAULT_FALLBACK_MODEL = "gemini-4-neon-xhigh"
+MODEL_UNAVAILABLE_RE = re.compile(
+    r"(quota|\b429\b|RESOURCE_EXHAUSTED|unavailable|\b503\b|capacity"
+    r"|model not found|not supported|invalid model selection|not recognized as a known model)",
+    re.IGNORECASE,
+)
+GUARD_BLOCK_RE = re.compile(
+    r"(readonly-review-guard|readonly-review allowlist|in readonly review|BLOCKED \(agy-readonly-review\))",
+    re.IGNORECASE,
+)
+
+DISCOVERY_DIRS = (".agents", ".agent", "_agents", "_agent")
+PROMPT_FLAGS = {"-p", "--print", "--prompt"}
+VALUE_FLAGS = {"--effort", "--model", "--conversation", "--output-format", "--print-timeout", "--add-dir"}
+BOOL_FLAGS = {"--sandbox", "--disable-slash-commands"}
+VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+VALID_OUTPUT_FORMATS = {"text", "json", "stream-json"}
+
+
+def fail(msg: str) -> NoReturn:
+    sys.stderr.write(f"BLOCKED (agy-readonly-review): {msg}\n")
+    sys.exit(2)
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _command_matches_path(raw_cmd: object, expected: pathlib.Path, home: pathlib.Path) -> bool:
+    if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+        return False
+    expanded = raw_cmd.strip().replace("$HOME", str(home))
+    if expanded.startswith("~/"):
+        expanded = str(home / expanded[2:])
+    return pathlib.Path(expanded).resolve() == expected.resolve()
+
+
+def check_global_integrity(home: pathlib.Path | None = None) -> None:
+    root = (home or _resolve_home()).resolve()
+    paths = _resolve_paths(root)
+    for key in ("agent", "settings", "guard", "hooks"):
+        p = paths[key]
+        if not p.is_file():
+            fail(f"missing required global read-only file: {p}")
+    if not os.access(paths["guard"], os.X_OK):
+        fail(f"guard script is not executable: {paths['guard']}")
+
+    for key, expected in PINNED_SHA256.items():
+        p = paths[key]
+        actual = sha256_file(p)
+        if actual != expected:
+            fail(f"digest mismatch for {p}: expected {expected}, got {actual}")
+
+    hooks = json.loads(paths["hooks"].read_text(encoding="utf-8"))
+    if not isinstance(hooks, dict):
+        fail("~/.gemini/config/hooks.json root must be a JSON object")
+    guard_cfg = hooks.get("readonly-review-guard")
+    if not isinstance(guard_cfg, dict) or guard_cfg.get("enabled", True) is False:
+        fail("readonly-review-guard hook is missing or disabled in ~/.gemini/config/hooks.json")
+    pre_tool = guard_cfg.get("PreToolUse")
+    if not isinstance(pre_tool, list) or not any(
+        isinstance(g, dict)
+        and g.get("matcher") in ("*", "")
+        and any(
+            isinstance(h, dict) and _command_matches_path(h.get("command"), paths["guard"], root)
+            for h in (g.get("hooks") or [])
+        )
+        for g in pre_tool
+    ):
+        fail("readonly-review-guard PreToolUse wildcard handler is missing or altered in hooks.json")
+
+
+def validate_model_env(name: str, raw: str) -> str:
+    val = raw.strip()
+    if not val:
+        return ""
+    if "\x00" in val or val.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in val):
+        fail(f"invalid model value in {name}: {val!r}")
+    return val
+
+
+def normalize_model_spec(raw: str) -> str:
+    spec = (raw or "").strip()
+    if not spec:
+        return ""
+    if "\x00" in spec or spec.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in spec):
+        return ""
+    _, rest = spec.split("/", 1) if "/" in spec else ("", spec)
+    if ":" in rest:
+        model, thinking = rest.rsplit(":", 1)
+        if not model or not thinking:
+            return ""
+        rest = f"{model}-{thinking}"
+    return rest
+
+
+def load_models_config(home: pathlib.Path | None = None) -> dict:
+    env_path = (os.environ.get("HARNESS_MODELS_CONFIG") or "").strip()
+    cfg_path = pathlib.Path(env_path).expanduser() if env_path else _resolve_paths(home)["models"]
+    if not cfg_path.is_file():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def model_has_embedded_effort(model: str) -> bool:
+    low = model.lower()
+    return "orchestrator" in low or low.endswith(("-low", "-medium", "-high", "-xhigh"))
+
+
+def parse_and_validate_args(
+    argv: list[str], home: pathlib.Path | None = None
+) -> tuple[list[str], list[pathlib.Path], str, bool]:
+    roots = [pathlib.Path.cwd().resolve()]
+    sanitized: list[str] = []
+    prompt_count = 0
+    explicit_model: str | None = None
+    explicit_effort: str | None = None
+    i = 0
+
+    while i < len(argv):
+        arg = argv[i]
+        if not arg.startswith("-") or arg == "-" or arg == "--":
+            fail(f"disallowed positional argument or subcommand: {arg}")
+
+        if "=" in arg:
+            flag, val = arg.split("=", 1)
+            has_inline_val = True
+        else:
+            flag, val = arg, ""
+            has_inline_val = False
+
+        if flag in BOOL_FLAGS:
+            if has_inline_val:
+                fail(f"boolean flag does not accept inline value: {arg}")
+            sanitized.append(flag)
+            i += 1
+            continue
+
+        if flag in PROMPT_FLAGS or flag in VALUE_FLAGS:
+            if not has_inline_val:
+                if i + 1 >= len(argv):
+                    fail(f"missing value for flag: {flag}")
+                val = argv[i + 1]
+                i += 2
+            else:
+                i += 1
+
+            if not val or "\x00" in val:
+                fail(f"empty or invalid value for flag: {flag}")
+
+            if flag in PROMPT_FLAGS:
+                prompt_count += 1
+                if prompt_count > 1:
+                    fail("multiple prompt flags are not allowed")
+                sanitized.extend(["-p", val])
+            elif flag == "--effort":
+                if val not in VALID_EFFORTS:
+                    fail(f"invalid --effort value: {val}")
+                explicit_effort = val
+            elif flag == "--model":
+                validated = validate_model_env("--model", val)
+                normalized = normalize_model_spec(validated)
+                if not normalized:
+                    fail(f"invalid --model value: {val!r}")
+                explicit_model = normalized
+            elif flag == "--output-format":
+                if val not in VALID_OUTPUT_FORMATS:
+                    fail(f"invalid --output-format value: {val}")
+                sanitized.extend([flag, val])
+            elif flag == "--add-dir":
+                resolved = pathlib.Path(val).expanduser().resolve()
+                if not resolved.is_dir():
+                    fail(f"--add-dir path is not an existing directory: {val}")
+                roots.append(resolved)
+                sanitized.extend([flag, str(resolved)])
+            else:
+                sanitized.extend([flag, val])
+            continue
+
+        fail(f"flag not in read-only allowlist: {flag}")
+
+    if prompt_count != 1:
+        fail("headless prompt flag (-p/--print/--prompt) is required")
+
+    models_cfg = load_models_config(home)
+    cfg_manual_default = normalize_model_spec(str(models_cfg.get("manual_default") or ""))
+    cfg_override_effort = bool(models_cfg.get("manual_override_effort", False))
+
+    if explicit_model is None:
+        env_primary = validate_model_env(
+            "AGY_REVIEW_PRIMARY_MODEL", os.environ.get("AGY_REVIEW_PRIMARY_MODEL", "")
+        )
+        if env_primary:
+            selected_model = env_primary
+            model_is_default = False
+            sanitized.extend(["--model", selected_model])
+            if explicit_effort and not model_has_embedded_effort(selected_model):
+                sanitized.extend(["--effort", explicit_effort])
+        elif explicit_effort and not cfg_override_effort:
+            selected_model = DEFAULT_EFFORT_MODELS.get(explicit_effort, cfg_manual_default or DEFAULT_PRIMARY_MODEL)
+            model_is_default = True
+            sanitized.extend(["--model", selected_model])
+        else:
+            selected_model = cfg_manual_default or DEFAULT_PRIMARY_MODEL
+            model_is_default = True
+            sanitized.extend(["--model", selected_model])
+    else:
+        selected_model = explicit_model
+        model_is_default = False
+        sanitized.extend(["--model", selected_model])
+        if explicit_effort and not model_has_embedded_effort(selected_model):
+            sanitized.extend(["--effort", explicit_effort])
+
+    return sanitized, roots, selected_model, model_is_default
+
+
+def build_fallback_args(sanitized_args: list[str], fallback_model: str) -> list[str]:
+    drop_effort = model_has_embedded_effort(fallback_model)
+    rebuilt: list[str] = []
+    i = 0
+    while i < len(sanitized_args):
+        flag = sanitized_args[i]
+        if flag in BOOL_FLAGS or i + 1 >= len(sanitized_args):
+            rebuilt.append(flag)
+            i += 1
+            continue
+        val = sanitized_args[i + 1]
+        if flag == "--model":
+            rebuilt.extend(["--model", fallback_model])
+        elif drop_effort and flag == "--effort":
+            pass
+        else:
+            rebuilt.extend([flag, val])
+        i += 2
+    return rebuilt
+
+
+def summarize_reason(stderr_text: str) -> str:
+    for line in stderr_text.splitlines():
+        clean = " ".join(line.split())
+        if clean and MODEL_UNAVAILABLE_RE.search(clean):
+            return clean[:160]
+    first = " ".join(stderr_text.split())
+    return first[:160] if first else "model unavailable"
+
+
+def scan_dir_for_shadow(sub_dir: pathlib.Path) -> None:
+    if not sub_dir.is_dir():
+        return
+    for candidate in sub_dir.rglob("*"):
+        if candidate.is_file() and candidate.suffix.lower() in (".md", ".json"):
+            txt = candidate.read_text(encoding="utf-8", errors="ignore")
+            if candidate.stem == "readonly-reviewer" or "readonly-reviewer" in txt:
+                fail(f"workspace customization shadows readonly-reviewer: {candidate}")
+
+
+def check_no_workspace_shadowing(roots: list[pathlib.Path]) -> None:
+    checked: set[pathlib.Path] = set()
+    for start in roots:
+        cur = start if start.is_dir() else start.parent
+        while True:
+            if cur in checked:
+                break
+            checked.add(cur)
+            for mf_root in (cur / "agents.json", cur / "plugins.json"):
+                if mf_root.is_file() and "readonly-reviewer" in mf_root.read_text(encoding="utf-8", errors="ignore"):
+                    fail(f"workspace manifest references readonly-reviewer: {mf_root}")
+            if any((cur / p).exists() for p in ("plugin.json", ".antigravity-plugin", ".gemini-plugin")):
+                scan_dir_for_shadow(cur / "agents")
+            for dname in DISCOVERY_DIRS:
+                base = cur / dname
+                if not base.is_dir():
+                    continue
+                scan_dir_for_shadow(base / "agents")
+                scan_dir_for_shadow(base / "plugins")
+                for manifest in ("agents.json", "plugins.json"):
+                    mf = base / manifest
+                    if mf.is_file() and "readonly-reviewer" in mf.read_text(encoding="utf-8", errors="ignore"):
+                        fail(f"workspace manifest references readonly-reviewer: {mf}")
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+
+def main() -> None:
+    home = _resolve_home()
+    paths = _resolve_paths(home)
+    check_global_integrity(home)
+    sanitized_args, roots, selected_model, model_is_default = parse_and_validate_args(sys.argv[1:], home)
+    models_cfg = load_models_config(home)
+    cfg_fallback = normalize_model_spec(str(models_cfg.get("fallback") or ""))
+    fallback_model = (
+        validate_model_env(
+            "AGY_REVIEW_FALLBACK_MODEL", os.environ.get("AGY_REVIEW_FALLBACK_MODEL", "")
+        )
+        or cfg_fallback
+        or DEFAULT_FALLBACK_MODEL
+    )
+    check_no_workspace_shadowing(roots)
+
+    env = os.environ.copy()
+    env["AGY_READONLY_REVIEW"] = "1"
+    base_cmd = [
+        _resolve_agy_bin(home),
+        "--agent",
+        "readonly-reviewer",
+        "--settings",
+        str(paths["settings"]),
+    ]
+    res = subprocess.run(
+        [*base_cmd, *sanitized_args],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    stderr_text = res.stderr.decode("utf-8", errors="replace")
+    should_fallback = (
+        res.returncode > 0
+        and model_is_default
+        and fallback_model.lower() != selected_model.lower()
+        and not GUARD_BLOCK_RE.search(stderr_text)
+        and bool(MODEL_UNAVAILABLE_RE.search(stderr_text))
+    )
+    if should_fallback:
+        reason = summarize_reason(stderr_text)
+        sys.stderr.write(f"FALLBACK: {selected_model} -> {fallback_model} ({reason})\n")
+        sys.stderr.flush()
+        fallback_args = build_fallback_args(sanitized_args, fallback_model)
+        res = subprocess.run(
+            [*base_cmd, *fallback_args],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    if res.stdout:
+        sys.stdout.buffer.write(res.stdout)
+        sys.stdout.buffer.flush()
+    if res.stderr:
+        sys.stderr.buffer.write(res.stderr)
+        sys.stderr.buffer.flush()
+    exit_code = 128 + abs(res.returncode) if res.returncode < 0 else res.returncode
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()

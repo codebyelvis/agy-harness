@@ -1,0 +1,32 @@
+{
+  "readonly-review-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "$HOME/.gemini/config/hooks/readonly-review-guard.sh",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ]
+  },
+  "harness-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "$HOME/.gemini/harness/hooks/harness-guard.py",
+            "timeout": 5,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ]
+  }
+}

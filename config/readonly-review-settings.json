@@ -1,0 +1,12 @@
+{
+  "allowNonWorkspaceAccess": false,
+  "permissions": {
+    "deny": [
+      "write_file(/)",
+      "write_file(*)",
+      "command(*)",
+      "mcp(*)"
+    ]
+  },
+  "toolPermission": "request-review"
+}
