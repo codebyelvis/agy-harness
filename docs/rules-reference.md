@@ -36,7 +36,7 @@ Author: elvis
 ## 独立 `/autoloop` 闭环细则与 `/swarm` 选型
 
 - 控制脚本：`~/.gemini/harness/autoloop/autoloop_ctl.py`（推荐复用 [`codebyelvis/openspec-superpower-change`](https://github.com/codebyelvis/openspec-superpower-change) 的单源脚本）；模型路由：`~/.gemini/harness/config/models.json`。
-- 显式触发 `/autoloop` 时，首步必须执行 `python3 ~/.gemini/harness/autoloop/autoloop_ctl.py match --cwd "$TARGET_CWD"`；未匹配时从当前会话提炼上下文调用 `init-req` 自动落盘，连续完成编码、本地快检与 `run` 闭环直至 `PASS` 或 ≤2 轮自动返修熔断。
+- 显式触发 `/autoloop` 时，首步必须执行 `python3 ~/.gemini/harness/autoloop/autoloop_ctl.py match --cwd "$TARGET_CWD"`；`match` 自动跳过超期（默认 `>7d`）或 `verify_cmd` 目录已失效的 `skipped_stale` 旧单，无关旧单静默忽略不弹窗；上一轮已有推荐方案时零参数 `/autoloop` 默认直接采纳第 1 推荐方案落盘 `init-req`（默认选择记入 `--assumptions`）并连续推进至 `PASS` 或 ≤2 轮熔断，仅在命中 5 条硬确认红线（零上下文、外部/不可逆副作用、受保护客户端/扩权、不可逆契约分叉、熔断或静态 `deny`）时暂停确认。
 - 二次代码修复前必须执行一句 `Attack the Premise`（直面并验证首轮修复暗含的共享前提）；连续两次相同 `failure_signature` 立即熔断停机并汇报。
 - **模型档位推荐基准**（实际运行以 `models.json` 实时配置为准）：
   - 日常主力编码 / 快速审查（`fast`）：推荐 `gemini-4-neon:high`（响应速度与性价比均衡）；

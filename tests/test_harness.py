@@ -798,6 +798,7 @@ class SimLedgerAndAblationTests(unittest.TestCase):
             sim_md.parent.mkdir(parents=True)
             original_sim = (REPO_ROOT / "docs" / "SIM.md").read_text(encoding="utf-8")
             sim_md.write_text(original_sim, encoding="utf-8")
+            _, initial_sim_cnt = chk_mod.check_sim_ledger(sim_md)
 
             # Mock agy binary: fails zero-rule arm only when MOCK_FAIL_ZERO=1
             mock_agy = root / "mock-agy"
@@ -890,7 +891,7 @@ class SimLedgerAndAblationTests(unittest.TestCase):
 
                 errs_after_pass, cnt_after_pass = chk_mod.check_sim_ledger(sim_md)
                 self.assertEqual(errs_after_pass, [], errs_after_pass)
-                self.assertEqual(cnt_after_pass, 3)
+                self.assertEqual(cnt_after_pass, initial_sim_cnt)
 
                 _, blocks = abl_mod._load_sim_blocks(sim_md)
                 budget_entry = [b for _, b in blocks if b["id"] == "sim-l1-constitution-budget"][0]
@@ -925,7 +926,7 @@ class SimLedgerAndAblationTests(unittest.TestCase):
 
                 errs_after_create, cnt_after_create = chk_mod.check_sim_ledger(sim_md)
                 self.assertEqual(errs_after_create, [], errs_after_create)
-                self.assertEqual(cnt_after_create, 4)
+                self.assertEqual(cnt_after_create, initial_sim_cnt + 1)
                 _, blocks2 = abl_mod._load_sim_blocks(sim_md)
                 created = [b for _, b in blocks2 if b["id"] == "sim-zero-arm-guard"][0]
                 self.assertEqual(created["status"], "active")
@@ -936,6 +937,17 @@ class SimLedgerAndAblationTests(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+    def test_autoloop_skill_enforces_bias_to_execute_and_five_redlines(self):
+        skill_text = (REPO_ROOT / "skills" / "autoloop" / "SKILL.md").read_text(encoding="utf-8")
+        for token in (
+            "Bias-to-Execute",
+            "直接视为采纳第 1 推荐方案",
+            "5 条硬确认红线",
+            "skipped_stale",
+            "Matches user-configured deny rule",
+        ):
+            self.assertIn(token, skill_text)
 
 
 if __name__ == "__main__":

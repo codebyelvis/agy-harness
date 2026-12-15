@@ -109,3 +109,29 @@ Author: elvis
   ]
 }
 ```
+
+### sim-autoloop-bias-to-execute: `/autoloop` 默认自动执行契约与过期旧单过滤
+
+```json
+{
+  "schema": "agy-sim/v1",
+  "id": "sim-autoloop-bias-to-execute",
+  "surface": "skills/autoloop/SKILL.md#bias-to-execute",
+  "status": "active",
+  "root_cause": "Audit of 34 real /autoloop sessions showed 26/27 (96.3%) ask_question interruptions merely confirmed the first (Recommended) option, caused by re-asking prior recommendations, matching stale/missing-workdir reqs, and yielding mid-loop.",
+  "origin_anchor": "2026-12-15 AGY CLI + App /autoloop transcript audit (34 runs, 13 zero-interrupt, 26/27 recommended)",
+  "retirement_basis": "",
+  "reopen_condition": "",
+  "attempts": [
+    {
+      "date": "2026-12-15",
+      "model": "gemini-4-neon-high",
+      "change": "Added Bias-to-Execute default execution protocol, explicit 5-redline confirmation boundary, silent unrelated/stale req skip, single-shot static-deny handoff in autoloop/SKILL.md, and mechanical stale/missing-workdir filtering in autoloop_ctl.py match.",
+      "predicted": "Zero-arg /autoloop after a recommended plan runs end-to-end without redundant ask_question prompts while preserving all 5 safety redlines and skipping expired/missing-workdir reqs mechanically.",
+      "observed": "fixed: autoloop_ctl.py stale filter and autoloop/SKILL.md contract verified by unit tests across Python 3.11 and 3.9.6; real session interruption rate to be tracked in subsequent runs.",
+      "outcome": "fixed",
+      "ablation_ref": ""
+    }
+  ]
+}
+```

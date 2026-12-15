@@ -15,7 +15,7 @@ Author: elvis
 只要本轮触发 `/autoloop`（含零参数调用，即便上一轮结尾停在切片汇报）：
 1. **首条工具调用必须**执行 `python3 "$CTL" match --cwd "$TARGET_CWD"`，严禁跳过直接裸读业务文件。
 2. **`$TARGET_CWD` 必须指向实际改代码的活跃目录或 Git Worktree**（若配置了受保护业务仓策略，过程需求文档自动落盘外部工作台，零污染源码仓）。
-3. **连续闭环推进**：本轮连续完成剩余已授权切片直至 `run` 拿到 `PASS`、触发 2 轮自动返修熔断或遇到真实权限/架构阻塞，不在切片间停下要求回复「继续」。
+3. **连续闭环推进（消灭中途“继续”）**：进入闭环后、在拿到最终 `PASS`（或触发 2 轮返修熔断 / 下方 5 条硬红线）之前，任何子阶段完成（本地测试绿、后台任务唤醒、首轮修复完成）都必须在同一轮直接发出下一步工具调用，严禁只发阶段汇报就交回控制权。
 
 ## 执行流程
 
@@ -23,8 +23,8 @@ Author: elvis
 ```bash
 python3 "$CTL" match --cwd "$TARGET_CWD"
 ```
-- `"matched": true`：直接采用返回的 `req_path`、`verify_cmd` 与 `accept`（如有新增补充先更新文档）。
-- `"matched": false`（`DISTILL_FROM_CURRENT_SESSION`）：严禁停下让用户手写文档，立即从当前会话提炼 `slug`、`title`、`summary`、`cmd` 与可判定 `accept`，调用 `init-req` 落盘：
+- `"matched": true`：采用返回的 `req_path`、`verify_cmd` 与 `accept`（如有新增补充先更新文档）；**但若命中的旧单主题明显与当前会话刚讨论的新任务无关，直接静默忽略该旧单（不弹 `ask_question` 二选一），按下方 `DISTILL_FROM_CURRENT_SESSION` 针对当前会话目标目录落盘闭环**。
+- `"matched": false`（`DISTILL_FROM_CURRENT_SESSION`，含 `match` 自动跳过超期或工作目录已失效的 `skipped_stale` 旧单）：严禁停下让用户手写文档，立即从当前会话提炼 `slug`、`title`、`summary`、`cmd` 与可判定 `accept`，调用 `init-req` 落盘：
   ```bash
   python3 "$CTL" init-req \
     --cwd "$TARGET_CWD" \
@@ -40,7 +40,15 @@ python3 "$CTL" match --cwd "$TARGET_CWD"
   ```
 - `DISTILL_FROM_CURRENT_SESSION` 必须传 `--user-constraints` 与 `--assumptions`；已知修改文件范围时传 `--allowed-path`（落锁于 `STATE_ROOT/scope-locks/`，L0 Hook 禁止直接篡改；确需扩权须先获用户确认再调用 `python3 "$CTL" update-scope --req <path> --allowed-path ... --confirm-reason "<理由>"`）。
 - 若验收标准明确要求真实数据源/端到端/真机，或 `verify_mode: real`，`gov_runner.py` 将前置拦空壳/Mock 命令并后置核验 `REAL_CHAIN_EVIDENCE: VERIFIED`。
-- 仅当当前会话完全无需求上下文或存在核心方案实质歧义时，才集中提问 1 次。
+- **默认自动执行协议（Bias-to-Execute，消除推荐项二次弹窗）**：
+  - 上一轮已给出明确推荐方案或下一步清单时，用户发零参数 `/autoloop` **直接视为采纳第 1 推荐方案**，立即 `init-req` 并一路闭环执行到 `PASS`，严禁再发 `ask_question` 复问“是否按推荐执行 / 目标范围 / 常规细节”；
+  - 纯本地可逆常规选择（只处理本窗不动他窗、开源仓默认 GitHub noreply 邮箱 + 自动脱敏 + CI、本地隔离分支或 `git init` 不 push）免问直跑，所有默认选择如实写入 `--assumptions` 并在交付摘要回显；
+  - **仅命中以下 5 条硬确认红线才允许暂停提问**：
+    1. 新会话首句发裸 `/autoloop` 且 `match` 无有效（非 stale）待办；
+    2. 外部或不可逆副作用（`git push`、合并/修改远端 MR、生产发版/打 tag、改生产数据、删受保护资产）；
+    3. 触及需确认的客户端工程或 `scope_violation` 需 `update-scope` 扩权；
+    4. 不可逆 Schema / 公共 API 破坏或两个互斥且无明确推荐的业务口径；
+    5. 触发 2 轮返修熔断、连续同签名失败或工具层静态 `deny` 拦截。
 
 ### 2. 职责边界内根因实现与本地快检
 - 严守任务边界不碰无关模块，但在当前职责内**拒绝创可贴式最小改动**：优先直击根因、消除同处死代码、遵守编码反膨胀 5 原则。
@@ -68,4 +76,5 @@ python3 "$CTL" run \
   - `mock_only_verification`：补齐真实数据源/端到端实测命令与证据，不得用 Mock 冒充通过；
   - 连续两次相同 `failure_signature`：立即熔断停机并汇报；
   - 第 2 轮代码修复前必须执行一句 **`Attack the Premise`**（正面质疑并核查第 1 轮修复暗含的共享前提）；
-  - 最多自动返修 **2 轮**，超限或 `BLOCKED` 立即停止并汇报真实阻碍。
+  - 最多自动返修 **2 轮**，超限或 `BLOCKED` 立即停止并汇报真实阻碍；
+  - **静态 `deny` 一次交代**：若工具层返回 `Matches user-configured deny rule`，属客户端静态策略拦截（对话口头授权无法覆盖），首次命中即停手并一次性给出干净可复制的最小终端命令块，禁止重复试探造成二次往返。
