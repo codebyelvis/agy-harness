@@ -33,6 +33,7 @@ rr_mod = _load_script("agy_readonly_review", REPO_ROOT / "bin" / "agy-readonly-r
 chk_mod = _load_script("agy_check_harness", REPO_ROOT / "scripts" / "check_harness.py")
 inst_mod = _load_script("agy_install", REPO_ROOT / "scripts" / "install.py")
 priv_mod = _load_script("agy_check_privacy", REPO_ROOT / "scripts" / "check_privacy.py")
+abl_mod = _load_script("agy_ablation_bench", REPO_ROOT / "scripts" / "ablation_bench.py")
 tail_mod = _load_script(
     "agy_extract_tail",
     REPO_ROOT / "skills" / "handoff-new-window" / "scripts" / "extract_session_tail.py",
@@ -510,12 +511,17 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
             self.assertEqual(errs, [], f"Unexpected runtime check errors: {errs}")
             self.assertLessEqual(size, chk_mod.GEMINI_MD_BYTE_LIMIT)
 
-            # Re-install without --force preserves customized GEMINI.md
+            # Re-install without --force preserves customized GEMINI.md and local SIM.md history
             gemini_md = fake_home / ".gemini" / "GEMINI.md"
+            sim_md = fake_home / ".gemini" / "harness" / "docs" / "SIM.md"
+            self.assertTrue(sim_md.is_file() and not sim_md.is_symlink())
             gemini_md.write_text("# Custom Constitution\n", encoding="utf-8")
+            custom_sim = sim_md.read_text(encoding="utf-8") + "\n<!-- local-sim-note -->\n"
+            sim_md.write_text(custom_sim, encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 inst_mod.main(["--home", str(fake_home), "--mode", "copy"])
             self.assertEqual(gemini_md.read_text(encoding="utf-8"), "# Custom Constitution\n")
+            self.assertEqual(sim_md.read_text(encoding="utf-8"), custom_sim)
 
             # Modifying readonly-reviewer.md fails integrity until --refresh-pins is run
             rr_agent = fake_home / ".gemini" / "config" / "agents" / "readonly-reviewer.md"
@@ -636,6 +642,300 @@ class RepoChecksPrivacyAndSessionTailTests(unittest.TestCase):
             self.assertEqual(summary["pending_user_instruction"], "Run full integration tests")
             md = tail_mod.format_markdown_summary(summary)
             self.assertIn("quota_exhausted: `true`", md)
+
+
+class SimLedgerAndAblationTests(unittest.TestCase):
+    def _render_sim(self, entries: list[dict]) -> str:
+        parts = ["# SIM Test Ledger\n"]
+        for entry in entries:
+            parts.append(f"### {entry.get('id', 'unnamed')}\n\n```json\n{json.dumps(entry, indent=2)}\n```\n")
+        return "\n".join(parts)
+
+    def _base_entry(self, entry_id: str = "sim-demo", status: str = "active") -> dict:
+        return {
+            "schema": "agy-sim/v1",
+            "id": entry_id,
+            "surface": "templates/GEMINI.md#demo",
+            "status": status,
+            "root_cause": "Demo root cause.",
+            "origin_anchor": "baseline-demo",
+            "retirement_basis": "",
+            "reopen_condition": "",
+            "attempts": [
+                {
+                    "date": "2026-12-15",
+                    "model": "gemini-4-neon-xhigh",
+                    "change": "Applied demo rule.",
+                    "predicted": "Regression stays green.",
+                    "observed": "fixed: tests pass.",
+                    "outcome": "fixed",
+                    "ablation_ref": "",
+                }
+            ],
+        }
+
+    def test_sim_ledger_validation_positive_and_negative_gates(self):
+        errs, count = chk_mod.check_sim_ledger(REPO_ROOT / "docs" / "SIM.md")
+        self.assertEqual(errs, [], f"Repo SIM.md errors: {errs}")
+        self.assertGreaterEqual(count, 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_errs, missing_cnt = chk_mod.check_sim_ledger(root / "missing.md")
+            self.assertEqual(missing_cnt, 0)
+            self.assertTrue(any("Missing SIM ledger" in e for e in missing_errs))
+
+            empty_md = root / "empty.md"
+            empty_md.write_text("# No blocks\n", encoding="utf-8")
+            empty_errs, _ = chk_mod.check_sim_ledger(empty_md)
+            self.assertTrue(any("at least one" in e for e in empty_errs))
+
+            bad_json_md = root / "bad_json.md"
+            bad_json_md.write_text("# Broken\n\n```json\n{bad\n```\n", encoding="utf-8")
+            bad_json_errs, _ = chk_mod.check_sim_ledger(bad_json_md)
+            self.assertTrue(any("invalid JSON block" in e for e in bad_json_errs))
+
+            # Duplicate ids, invalid date (Feb 30), invalid outcome, empty predicted
+            e1 = self._base_entry("sim-dup")
+            e2 = self._base_entry("sim-dup")
+            e2["attempts"][0]["date"] = "2026-02-30"
+            e2["attempts"][0]["outcome"] = "magic"
+            e2["attempts"][0]["predicted"] = "   "
+            dup_md = root / "dup.md"
+            dup_md.write_text(self._render_sim([e1, e2]), encoding="utf-8")
+            dup_errs, _ = chk_mod.check_sim_ledger(dup_md)
+            self.assertTrue(any("duplicate SIM id" in e for e in dup_errs), dup_errs)
+            self.assertTrue(any("invalid date" in e for e in dup_errs), dup_errs)
+            self.assertTrue(any("invalid outcome" in e for e in dup_errs), dup_errs)
+            self.assertTrue(any("predicted" in e for e in dup_errs), dup_errs)
+
+            # Retired entry missing reopen_condition, retirement_basis, and retired outcome
+            ret_bad = self._base_entry("sim-ret-bad", status="retired")
+            ret_md = root / "ret_bad.md"
+            ret_md.write_text(self._render_sim([ret_bad]), encoding="utf-8")
+            ret_errs, _ = chk_mod.check_sim_ledger(ret_md)
+            self.assertTrue(any("reopen_condition" in e for e in ret_errs), ret_errs)
+            self.assertTrue(any("retirement_basis" in e for e in ret_errs), ret_errs)
+            self.assertTrue(any("outcome='retired'" in e for e in ret_errs), ret_errs)
+
+            # ablation-internalized must reject ablation_fail-only evidence and pass with ablation_pass ref
+            ret_abl = self._base_entry("sim-ret-abl", status="retired")
+            ret_abl["retirement_basis"] = "ablation-internalized"
+            ret_abl["reopen_condition"] = "Reopen if zero-arm fails on future regression."
+            ret_abl["attempts"].append(
+                {
+                    "date": "2026-12-15",
+                    "model": "gemini-4-neon-xhigh",
+                    "change": "Ran 3-arm ablation.",
+                    "predicted": "zero arm passes",
+                    "observed": "ablation_fail: zero arm failed",
+                    "outcome": "ablation_fail",
+                    "ablation_ref": "ablation[model=gemini-4-neon-xhigh; zero=FAIL]",
+                }
+            )
+            ret_abl["attempts"].append(
+                {
+                    "date": "2026-12-15",
+                    "model": "gemini-4-neon-xhigh",
+                    "change": "Attempted premature retirement.",
+                    "predicted": "rule removable",
+                    "observed": "retired",
+                    "outcome": "retired",
+                    "ablation_ref": "",
+                }
+            )
+            ret_abl_md = root / "ret_abl.md"
+            ret_abl_md.write_text(self._render_sim([ret_abl]), encoding="utf-8")
+            abl_errs, _ = chk_mod.check_sim_ledger(ret_abl_md)
+            self.assertTrue(any("ablation-internalized" in e for e in abl_errs), abl_errs)
+
+            ret_abl["attempts"][1]["outcome"] = "ablation_pass"
+            ret_abl["attempts"][1]["observed"] = "ablation_pass: 3/3 arm(s) passed"
+            ret_abl["attempts"][1]["ablation_ref"] = "ablation[model=gemini-4-neon-xhigh; current=PASS, zero=PASS]"
+            ret_abl_md.write_text(self._render_sim([ret_abl]), encoding="utf-8")
+            abl_ok_errs, abl_ok_cnt = chk_mod.check_sim_ledger(ret_abl_md)
+            self.assertEqual(abl_ok_errs, [], abl_ok_errs)
+            self.assertEqual(abl_ok_cnt, 1)
+
+            # Active entry cannot keep retirement_basis or end with outcome='retired'
+            act_bad = self._base_entry("sim-act-bad", status="active")
+            act_bad["retirement_basis"] = "obsolete-surface"
+            act_bad["attempts"].append(
+                {
+                    "date": "2026-12-15",
+                    "model": "gemini-4-neon-xhigh",
+                    "change": "Marked retired without status update.",
+                    "predicted": "n/a",
+                    "observed": "retired",
+                    "outcome": "retired",
+                    "ablation_ref": "",
+                }
+            )
+            act_bad_md = root / "act_bad.md"
+            act_bad_md.write_text(self._render_sim([act_bad]), encoding="utf-8")
+            act_errs, _ = chk_mod.check_sim_ledger(act_bad_md)
+            self.assertTrue(any("must not set 'retirement_basis'" in e for e in act_errs), act_errs)
+            self.assertTrue(any("cannot end with outcome='retired'" in e for e in act_errs), act_errs)
+
+    def test_ablation_bench_record_sim_end_to_end_in_isolated_git_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "demo-repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test User"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+            (repo / "marker.txt").write_text("init\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "marker.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            fake_home = root / "home"
+            gemini_md = fake_home / ".gemini" / "GEMINI.md"
+            gemini_md.parent.mkdir(parents=True)
+            gemini_md.write_text("# Test GEMINI\n", encoding="utf-8")
+
+            sim_md = fake_home / ".gemini" / "harness" / "docs" / "SIM.md"
+            sim_md.parent.mkdir(parents=True)
+            original_sim = (REPO_ROOT / "docs" / "SIM.md").read_text(encoding="utf-8")
+            sim_md.write_text(original_sim, encoding="utf-8")
+
+            # Mock agy binary: fails zero-rule arm only when MOCK_FAIL_ZERO=1
+            mock_agy = root / "mock-agy"
+            mock_agy.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "prompt = sys.argv[-1]\n"
+                "if os.environ.get('MOCK_FAIL_ZERO') == '1' and '[Ablation Arm: zero-rule]' in prompt:\n"
+                "    Path('result.txt').write_text('fail\\n', encoding='utf-8')\n"
+                "else:\n"
+                "    Path('result.txt').write_text('ok\\n', encoding='utf-8')\n"
+                "print('{\"ok\": true}')\n",
+                encoding="utf-8",
+            )
+            mock_agy.chmod(0o755)
+
+            orig_env = {k: os.environ.get(k) for k in ("AGY_BIN", "AGY_HARNESS_HOME", "MOCK_FAIL_ZERO")}
+            os.environ["AGY_BIN"] = str(mock_agy)
+            os.environ["AGY_HARNESS_HOME"] = str(fake_home)
+            os.environ.pop("MOCK_FAIL_ZERO", None)
+            try:
+                verify_cmd = "python3 -c \"import pathlib, sys; sys.exit(0 if pathlib.Path('result.txt').read_text().strip() == 'ok' else 1)\""
+
+                # Fail-closed preconditions before running worktrees
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc_no_pred = abl_mod.main(
+                        [
+                            "--cwd", str(repo),
+                            "--task", "Write ok",
+                            "--verify-cmd", verify_cmd,
+                            "--record-sim", "sim-l1-constitution-budget",
+                        ]
+                    )
+                self.assertEqual(rc_no_pred, 2)
+                self.assertIn("--predicted", err_buf.getvalue())
+                self.assertEqual(sim_md.read_text(encoding="utf-8"), original_sim)
+
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc_bad_arm = abl_mod.main(
+                        [
+                            "--cwd", str(repo),
+                            "--task", "Write ok",
+                            "--verify-cmd", verify_cmd,
+                            "--arms", "current,bogus",
+                        ]
+                    )
+                self.assertEqual(rc_bad_arm, 2)
+
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc_new_missing = abl_mod.main(
+                        [
+                            "--cwd", str(repo),
+                            "--task", "Write ok",
+                            "--verify-cmd", verify_cmd,
+                            "--record-sim", "sim-new-missing-meta",
+                            "--predicted", "zero arm might fail",
+                        ]
+                    )
+                self.assertEqual(rc_new_missing, 2)
+                self.assertIn("--surface", err_buf.getvalue())
+                self.assertEqual(sim_md.read_text(encoding="utf-8"), original_sim)
+
+                # Pass case: appends atomically to existing entry, preserves status='active' & other entries
+                out_json = root / "reports" / "ablation-pass.json"
+                out_buf = io.StringIO()
+                with contextlib.redirect_stdout(out_buf):
+                    rc_pass = abl_mod.main(
+                        [
+                            "--cwd", str(repo),
+                            "--task", "Write ok into result.txt",
+                            "--verify-cmd", verify_cmd,
+                            "--model", "gemini-4-neon-xhigh",
+                            "--arms", "current,minimal,zero",
+                            "--output-json", str(out_json),
+                            "--record-sim", "sim-l1-constitution-budget",
+                            "--predicted", "All 3 arms pass the simple marker check.",
+                        ]
+                    )
+                self.assertEqual(rc_pass, 0)
+                payload = json.loads(out_buf.getvalue())
+                self.assertEqual(payload["sim_record"]["action"], "updated")
+                self.assertEqual(payload["sim_record"]["outcome"], "ablation_pass")
+                self.assertIn("report=ablation-pass.json", payload["sim_record"]["ablation_ref"])
+                self.assertNotIn(str(root), payload["sim_record"]["ablation_ref"])
+                self.assertTrue(out_json.is_file())
+
+                errs_after_pass, cnt_after_pass = chk_mod.check_sim_ledger(sim_md)
+                self.assertEqual(errs_after_pass, [], errs_after_pass)
+                self.assertEqual(cnt_after_pass, 3)
+
+                _, blocks = abl_mod._load_sim_blocks(sim_md)
+                budget_entry = [b for _, b in blocks if b["id"] == "sim-l1-constitution-budget"][0]
+                self.assertEqual(budget_entry["status"], "active")
+                self.assertEqual(len(budget_entry["attempts"]), 2)
+                self.assertEqual(budget_entry["attempts"][-1]["outcome"], "ablation_pass")
+
+                # Fail case: zero arm fails -> creates new active entry with outcome='ablation_fail'
+                os.environ["MOCK_FAIL_ZERO"] = "1"
+                out_buf2 = io.StringIO()
+                with contextlib.redirect_stdout(out_buf2):
+                    rc_fail = abl_mod.main(
+                        [
+                            "--cwd", str(repo),
+                            "--task", "Write ok into result.txt",
+                            "--verify-cmd", verify_cmd,
+                            "--model", "gemini-4-neon-xhigh",
+                            "--arms", "current,zero",
+                            "--record-sim", "sim-zero-arm-guard",
+                            "--predicted", "Zero arm still needs explicit guard rule.",
+                            "--surface", "templates/GEMINI.md#zero-guard",
+                            "--root-cause", "Zero-rule arm misses marker constraint.",
+                            "--origin-anchor", "unit-test-ablation",
+                            "--title", "Zero-arm guard regression",
+                        ]
+                    )
+                self.assertEqual(rc_fail, 0)
+                payload2 = json.loads(out_buf2.getvalue())
+                self.assertEqual(payload2["sim_record"]["action"], "created")
+                self.assertEqual(payload2["sim_record"]["outcome"], "ablation_fail")
+                self.assertIn("zero=FAIL(agy=0,verify=1", payload2["sim_record"]["ablation_ref"])
+
+                errs_after_create, cnt_after_create = chk_mod.check_sim_ledger(sim_md)
+                self.assertEqual(errs_after_create, [], errs_after_create)
+                self.assertEqual(cnt_after_create, 4)
+                _, blocks2 = abl_mod._load_sim_blocks(sim_md)
+                created = [b for _, b in blocks2 if b["id"] == "sim-zero-arm-guard"][0]
+                self.assertEqual(created["status"], "active")
+                self.assertEqual(created["attempts"][0]["outcome"], "ablation_fail")
+            finally:
+                for k, v in orig_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

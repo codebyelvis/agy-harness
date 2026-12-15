@@ -15,6 +15,7 @@ Supports two modes:
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -52,6 +53,24 @@ FORBIDDEN_RESIDUE = (
     "pi -p",
     "grok-cc",
 )
+SIM_SCHEMA = "agy-sim/v1"
+SIM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+SIM_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+SIM_STATUSES = frozenset({"active", "watching", "retired"})
+SIM_RETIREMENT_BASES = frozenset({
+    "mechanical-superseded",
+    "ablation-internalized",
+    "obsolete-surface",
+})
+SIM_OUTCOMES = frozenset({
+    "fixed",
+    "missed",
+    "reverted",
+    "ablation_pass",
+    "ablation_fail",
+    "retired",
+})
+SIM_JSON_BLOCK_RE = re.compile(r"(?ms)^```json[ \t]*\r?\n(.*?)\r?\n```[ \t]*$")
 
 
 def _sha256_file(path: Path) -> str:
@@ -146,6 +165,133 @@ def check_skill_frontmatter(skill_md: Path, expected_name: str) -> list[str]:
     return errs
 
 
+def _non_empty_str(val: object) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+def _is_valid_iso_date(val: object) -> bool:
+    if not isinstance(val, str) or not SIM_DATE_RE.fullmatch(val.strip()):
+        return False
+    try:
+        datetime.date.fromisoformat(val.strip())
+    except ValueError:
+        return False
+    return True
+
+
+def check_sim_ledger(sim_md: Path) -> tuple[list[str], int]:
+    errs: list[str] = []
+    if not sim_md.is_file():
+        return [f"Missing SIM ledger: {sim_md}"], 0
+    text = sim_md.read_text(encoding="utf-8")
+    matches = list(SIM_JSON_BLOCK_RE.finditer(text))
+    if not matches:
+        return [f"{sim_md}: must contain at least one `{SIM_SCHEMA}` JSON entry block"], 0
+
+    seen_ids: set[str] = set()
+    valid_entries = 0
+    for idx, match in enumerate(matches, 1):
+        lineno = text.count("\n", 0, match.start()) + 1
+        loc = f"{sim_md}:{lineno} (entry #{idx})"
+        try:
+            entry = json.loads(match.group(1))
+        except Exception as exc:
+            errs.append(f"{loc}: invalid JSON block: {exc}")
+            continue
+        if not isinstance(entry, dict):
+            errs.append(f"{loc}: SIM entry must be a JSON object")
+            continue
+
+        entry_errs: list[str] = []
+        if entry.get("schema") != SIM_SCHEMA:
+            entry_errs.append(f"{loc}: schema must be {SIM_SCHEMA!r}, got {entry.get('schema')!r}")
+
+        entry_id = entry.get("id")
+        if not isinstance(entry_id, str) or not SIM_ID_RE.fullmatch(entry_id):
+            entry_errs.append(f"{loc}: invalid id {entry_id!r} (expected lowercase slug)")
+        elif entry_id in seen_ids:
+            entry_errs.append(f"{loc}: duplicate SIM id {entry_id!r}")
+        else:
+            seen_ids.add(entry_id)
+
+        for field in ("surface", "root_cause", "origin_anchor"):
+            if not _non_empty_str(entry.get(field)):
+                entry_errs.append(f"{loc}: missing or empty required field {field!r}")
+
+        status = entry.get("status")
+        if status not in SIM_STATUSES:
+            entry_errs.append(f"{loc}: invalid status {status!r} (expected one of {sorted(SIM_STATUSES)})")
+
+        retirement_basis = entry.get("retirement_basis", "")
+        reopen_condition = entry.get("reopen_condition", "")
+        if not isinstance(retirement_basis, str):
+            entry_errs.append(f"{loc}: 'retirement_basis' must be a string")
+            retirement_basis = ""
+        if not isinstance(reopen_condition, str):
+            entry_errs.append(f"{loc}: 'reopen_condition' must be a string")
+            reopen_condition = ""
+
+        attempts = entry.get("attempts")
+        valid_attempts: list[dict] = []
+        if not isinstance(attempts, list) or not attempts:
+            entry_errs.append(f"{loc}: 'attempts' must be a non-empty list")
+        else:
+            for a_idx, att in enumerate(attempts, 1):
+                aloc = f"{loc} attempt #{a_idx}"
+                if not isinstance(att, dict):
+                    entry_errs.append(f"{aloc}: must be a JSON object")
+                    continue
+                if not _is_valid_iso_date(att.get("date")):
+                    entry_errs.append(f"{aloc}: invalid date {att.get('date')!r} (expected YYYY-MM-DD)")
+                for afield in ("model", "change", "predicted", "observed"):
+                    if not _non_empty_str(att.get(afield)):
+                        entry_errs.append(f"{aloc}: missing or empty field {afield!r}")
+                if att.get("outcome") not in SIM_OUTCOMES:
+                    entry_errs.append(
+                        f"{aloc}: invalid outcome {att.get('outcome')!r} (expected one of {sorted(SIM_OUTCOMES)})"
+                    )
+                if "ablation_ref" in att and not isinstance(att.get("ablation_ref"), str):
+                    entry_errs.append(f"{aloc}: 'ablation_ref' must be a string")
+                valid_attempts.append(att)
+
+        if status == "retired":
+            if not reopen_condition.strip():
+                entry_errs.append(f"{loc}: retired entry requires non-empty 'reopen_condition'")
+            if retirement_basis.strip() not in SIM_RETIREMENT_BASES:
+                entry_errs.append(
+                    f"{loc}: retired entry requires 'retirement_basis' in {sorted(SIM_RETIREMENT_BASES)}, "
+                    f"got {retirement_basis!r}"
+                )
+            if not any(a.get("outcome") == "retired" for a in valid_attempts):
+                entry_errs.append(f"{loc}: retired entry requires at least one attempt with outcome='retired'")
+            if retirement_basis.strip() == "ablation-internalized":
+                has_ablation = any(
+                    a.get("outcome") in ("ablation_pass", "retired")
+                    and isinstance(a.get("ablation_ref"), str)
+                    and bool(a["ablation_ref"].strip())
+                    for a in valid_attempts
+                )
+                if not has_ablation:
+                    entry_errs.append(
+                        f"{loc}: retirement_basis='ablation-internalized' requires a non-empty 'ablation_ref' "
+                        "on an 'ablation_pass' or 'retired' attempt"
+                    )
+        elif status in SIM_STATUSES:
+            if retirement_basis.strip():
+                entry_errs.append(f"{loc}: non-retired entry must not set 'retirement_basis' ({retirement_basis!r})")
+            if valid_attempts and valid_attempts[-1].get("outcome") == "retired":
+                entry_errs.append(
+                    f"{loc}: non-retired entry cannot end with outcome='retired' (append a reopen attempt)"
+                )
+
+        if entry_errs:
+            errs.extend(entry_errs)
+        else:
+            valid_entries += 1
+
+    return errs, valid_entries
+
+
 def check_runtime_home(home: Path) -> tuple[list[str], int]:
     errs: list[str] = []
     gemini_md = home / ".gemini" / "GEMINI.md"
@@ -158,6 +304,8 @@ def check_runtime_home(home: Path) -> tuple[list[str], int]:
     l1_errs, size = check_l1_constitution(gemini_md)
     errs.extend(l1_errs)
     errs.extend(check_models_config(models_json))
+    sim_errs, _ = check_sim_ledger(harness_root / "docs" / "SIM.md")
+    errs.extend(sim_errs)
 
     if not guard_script.is_file() or not os.access(guard_script, os.X_OK):
         errs.append(f"L0 guard missing or non-executable: {guard_script}")
@@ -242,6 +390,8 @@ def check_repo(repo_root: Path) -> tuple[list[str], int]:
     l1_errs, size = check_l1_constitution(repo_root / "templates" / "GEMINI.md")
     errs.extend(l1_errs)
     errs.extend(check_models_config(repo_root / "config" / "models.json"))
+    sim_errs, _ = check_sim_ledger(repo_root / "docs" / "SIM.md")
+    errs.extend(sim_errs)
 
     for name in REQUIRED_CORE_SKILLS:
         errs.extend(check_skill_frontmatter(repo_root / "skills" / name / "SKILL.md", name))
@@ -299,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"HARNESS_CHECK [{scope}]: PASS "
-        f"(GEMINI.md={size}/{GEMINI_MD_BYTE_LIMIT} B, L0 pins OK, models.json OK, 5 core skills OK)"
+        f"(GEMINI.md={size}/{GEMINI_MD_BYTE_LIMIT} B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK)"
     )
     return 0
 

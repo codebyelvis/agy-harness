@@ -48,6 +48,6 @@ flowchart TB
 
 ## 3. 持续演进与防退化机制
 
-1. **规则消融验证**：每次主力模型升级，用 `scripts/ablation_bench.py` 在隔离 Git Worktree 中跑 `current` vs `minimal` vs `zero` 三臂对比，淘汰前沿模型已原生掌握的冗余散文规则。
+1. **轻量自进化记忆（SIM）与消融联动**：`docs/SIM.md` 按根因聚合 Harness 演化尝试（`origin_anchor`、`predicted`/`observed`、失败回退 `reverted` 与退役 `reopen_condition`），仅维护 Harness 时按需读取；每次主力模型升级，用 `scripts/ablation_bench.py --record-sim <id> --predicted "..."` 在隔离 Git Worktree 中跑 `current` vs `minimal` vs `zero` 三臂对比并原子写回实测证据，由 `scripts/check_harness.py` 机械守卫退役门禁（淘汰前需留存证据，绝不拍脑袋删规则或自动退役）。
 2. **模型路由热更新**：审查模型配置收敛至单一真源 `config/models.json`，文档不再写死过时默认模型。
 3. **公共仓防泄露门禁**：`scripts/check_privacy.py` 在本地测试与 GitHub Actions CI 中自动拦截本机绝对路径、私有内网 IP、非 noreply 个人邮箱与密钥片段，保障长期公开维护零泄露。

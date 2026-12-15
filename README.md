@@ -19,7 +19,7 @@
   - [`deep-research`](skills/deep-research/SKILL.md)：改编自 Google Gemini `demolab` v1.0.0 的简体中文并行一手深研工作流（3~5 正交视角、8~12 步硬预算、一手源强核、终止掉队慢任务）。
   - [`handoff-new-window`](skills/handoff-new-window/SKILL.md)：极简跨窗接力（含分支/`HEAD`/SHA-256 写归属避让）与 `extract_session_tail.py` 零爆窗崩溃/配额抢救。
 - **动态路由与编排分流**：[config/models.json](config/models.json) 单一真源管理 `fast` / `fast_escalated` / `pre_mr` / `fallback` / `manual_default`，[docs/rules-reference.md](docs/rules-reference.md) 提供模型档位推荐与 `/autoloop` vs `/swarm` + 异构 `@verifier` 选型指南。
-- **自检、隐私扫描与消融工具链**：零第三方依赖（纯 Python 3 标准库），开箱运行 `check_harness.py`、`check_privacy.py`、`ablation_bench.py` 与完整 `unittest` 回归套件。
+- **自检、SIM 演进账本、隐私扫描与消融工具链**：零第三方依赖（纯 Python 3 标准库），开箱运行 `check_harness.py`（含 `docs/SIM.md` 尝试记忆与规则退役门禁）、`check_privacy.py`、`ablation_bench.py --record-sim` 与完整 `unittest` 回归套件。
 
 ---
 
@@ -51,8 +51,9 @@ agy-harness/
 │       ├── SKILL.md
 │       └── scripts/extract_session_tail.py
 ├── docs/
+│   ├── SIM.md                        # 轻量自进化尝试记忆账本（按根因记录 attempts/provenance/退役依据）
 │   ├── architecture.md               # 三层架构与演进设计
-│   └── rules-reference.md            # 按需加载场景细则（#review/#delivery/#commit/#autoloop/#overlay）
+│   └── rules-reference.md            # 按需加载场景细则（#review/#delivery/#commit/#autoloop/#sim/#overlay）
 ├── scripts/
 │   ├── install.py                    # 一键安装/刷新工具（不覆盖已有私有配置）
 │   ├── check_harness.py              # 机械门禁与字节预算自检

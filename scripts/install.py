@@ -241,6 +241,14 @@ def install(args: argparse.Namespace) -> list[str]:
         dry_run=dry_run,
         actions=actions,
     )
+    _deploy_file(
+        REPO_ROOT / "docs" / "SIM.md",
+        home / ".gemini" / "harness" / "docs" / "SIM.md",
+        mode="copy",
+        overwrite=force,
+        dry_run=dry_run,
+        actions=actions,
+    )
     if args.with_policy:
         _deploy_file(
             REPO_ROOT / "config" / "harness-policy.example.json",

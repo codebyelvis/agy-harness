@@ -33,5 +33,5 @@
 | 重变更 / 深挖 / 并行深研 / 接力 | `spec-lite` / `deep-probe` / `deep-research` / `handoff-new-window` Skill | — |
 | 独立只读审查 | `~/.gemini/antigravity-cli/bin/agy-readonly-review`（禁双跑） | `#review` |
 | 提交与 MR 规范 | 本地 commit 后过文本校验 + 单次独立预审再 push；中性词 | `#commit` |
-| 维护 Harness | 改 `GEMINI.md` 或 `~/.gemini/harness/` 后必跑 `check_harness.py` | — |
+| 维护 Harness | 改 `GEMINI.md` 或 `~/.gemini/harness/` 前读 `docs/SIM.md`、后跑 `check_harness.py` | `#sim` |
 | 本机私有扩展 | 团队内网/构建/知识库等私有规则放 `local/overlay.md` 与 `harness-policy.json` | `#overlay` |

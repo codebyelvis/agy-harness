@@ -48,6 +48,15 @@ Author: elvis
   - **单模块 / 常规需求（单窗口可完整承载）**：走 `/autoloop` 单写者闭环（约省 50% 总 Token、零工作区合并冲突；小改勿过度上 Swarm）。
   - **跨多模块大改造（单窗口易爆或串行过慢）**：走 AGY 原生 `/swarm`，由 Coordinator 按目录/模块切分互不重叠的 `workspace:"share"` Worker 并发推进，并固定搭配 1 名异构模型 `@verifier` 独立执行测试与 `agy-readonly-review` 终验。
 
+<a id="sim"></a>
+## Harness 轻量自进化尝试记忆（SIM）与规则退役规范
+
+- **按需定位**：`~/.gemini/harness/docs/SIM.md` 仅在修改 `GEMINI.md`、`AGENTS.md`、L0 Hook、核心 Skill 或模型路由时按需读取，不进入日常业务热路径。
+- **修改前先查根因**：动手改规则或脚本前，先查对应 `surface` / `root_cause` 的历史 `attempts`（重点关注 `reverted` / `missed` 记录），避免换模型或跨周期维护时重踩已推翻的方向。
+- **测前写 `predicted`、测后写 `observed`**：`attempts` 只追加不覆盖，保留失败与回退记录；SIM 仅为 Optimizer 记忆，绝不替代测试、只读审查或人工授权。
+- **规则退役门禁**：将条目改为 `status: "retired"` 时，必须填写非空 `reopen_condition`、`retirement_basis`（`mechanical-superseded` / `ablation-internalized` / `obsolete-surface`）并追加一条 `outcome: "retired"` 的尝试记录；若以“新模型已内化”为依据（`ablation-internalized`），必须先用 `scripts/ablation_bench.py --record-sim <id> --predicted "..."` 留存真实三臂消融 `ablation_ref` 证据（脚本绝不自动退役规则）。
+- **机械校验**：每次更新 `GEMINI.md`、`docs/SIM.md` 或 Harness 脚本后，必须运行 `python3 ~/.gemini/harness/scripts/check_harness.py`（开源仓内加跑 `--repo-check` 与 `check_privacy.py`）。
+
 <a id="overlay"></a>
 ## 本机私有扩展机制（Local Overlay）
 
