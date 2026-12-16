@@ -27,6 +27,18 @@ CORE_SKILLS = (
     "deep-research",
     "handoff-new-window",
 )
+OPENSPEC_WRAPPER_ENTRIES = (
+    "SKILL.md",
+    "references",
+    "scripts",
+    "templates",
+)
+OPENSPEC_AUTOLOOP_SCRIPTS = (
+    "autoloop_ctl.py",
+    "gov_runner.py",
+    "pre_mr_review.py",
+    "check_commit_text.py",
+)
 SHARED_SKILLS = ("deep-research",)
 
 
@@ -147,6 +159,9 @@ def _merge_hooks_json(home: Path, *, dry_run: bool, actions: list[str]) -> None:
                     "matcher": "*",
                 }
             ],
+            "Stop": [
+                {"command": f"{hg_guard} --event stop", "timeout": 5, "type": "command"}
+            ],
         },
     }
     merged = dict(existing)
@@ -154,7 +169,7 @@ def _merge_hooks_json(home: Path, *, dry_run: bool, actions: list[str]) -> None:
     if not dry_run:
         hooks_path.parent.mkdir(parents=True, exist_ok=True)
         hooks_path.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    actions.append(f"MERGE_HOOKS: {hooks_path} (readonly-review-guard + harness-guard)")
+    actions.append(f"MERGE_HOOKS: {hooks_path} (readonly-review-guard + harness-guard PreToolUse/Stop)")
 
 
 def refresh_pins(
@@ -198,6 +213,107 @@ def refresh_pins(
             _ensure_executable(target_file, dry_run=False)
     note = " [detached copy]" if materialized else ""
     actions.append(f"REFRESH_PINS{note}: {launcher} ({', '.join(f'{k}={v[:10]}' for k, v in digests.items())})")
+
+
+def _detach_skill_path(path: Path, *, reason: str, dry_run: bool, actions: list[str]) -> None:
+    if path.is_symlink() or path.exists():
+        if not dry_run:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        actions.append(f"DETACH_SKILL: {path} ({reason})")
+
+
+def _deploy_openspec_wrapper(
+    openspec_repo: Path,
+    home: Path,
+    *,
+    mode: str,
+    dry_run: bool,
+    actions: list[str],
+) -> None:
+    repo_root = openspec_repo.expanduser().resolve()
+    missing = [name for name in OPENSPEC_WRAPPER_ENTRIES if not (repo_root / name).exists()]
+    if missing:
+        raise SystemExit(
+            f"Invalid --openspec-repo ({repo_root}): missing required entries: {', '.join(missing)}"
+        )
+
+    wrapper_dir = home / ".gemini" / "harness" / "skills" / "openspec-superpower-change"
+    if wrapper_dir.exists() and repo_root == wrapper_dir.resolve():
+        raise SystemExit(f"Invalid --openspec-repo: cannot point directly at wrapper directory ({wrapper_dir})")
+
+    if not dry_run:
+        if wrapper_dir.is_symlink():
+            wrapper_dir.unlink()
+        elif wrapper_dir.exists() and not wrapper_dir.is_dir():
+            wrapper_dir.unlink()
+        wrapper_dir.mkdir(parents=True, exist_ok=True)
+    actions.append(f"ENSURE_WRAPPER: {wrapper_dir} <- {repo_root}")
+
+    if wrapper_dir.is_dir() and not wrapper_dir.is_symlink():
+        for extra in sorted(wrapper_dir.iterdir()):
+            if extra.name not in OPENSPEC_WRAPPER_ENTRIES:
+                if not dry_run:
+                    if extra.is_dir() and not extra.is_symlink():
+                        shutil.rmtree(extra)
+                    else:
+                        extra.unlink()
+                actions.append(f"PRUNE_WRAPPER_EXTRA: {extra}")
+
+    for entry in OPENSPEC_WRAPPER_ENTRIES:
+        src = repo_root / entry
+        dst = wrapper_dir / entry
+        if src.is_dir():
+            _deploy_dir_link(src, dst, mode=mode, overwrite=True, dry_run=dry_run, actions=actions)
+        else:
+            _deploy_file(src, dst, mode=mode, overwrite=True, dry_run=dry_run, actions=actions)
+
+    agy_skill_roots = (
+        home / ".gemini" / "config" / "skills",
+        home / ".gemini" / "antigravity-cli" / "skills",
+    )
+    for root in agy_skill_roots:
+        _deploy_dir_link(
+            wrapper_dir if not dry_run else repo_root,
+            root / "openspec-superpower-change",
+            mode="symlink",
+            overwrite=True,
+            dry_run=dry_run,
+            actions=actions,
+        )
+        _detach_skill_path(
+            root / "spec-lite",
+            reason="superseded by openspec-superpower-change",
+            dry_run=dry_run,
+            actions=actions,
+        )
+
+    autoloop_dir = home / ".gemini" / "harness" / "autoloop"
+    for script_name in OPENSPEC_AUTOLOOP_SCRIPTS:
+        src_script = repo_root / "scripts" / script_name
+        if src_script.is_file():
+            _deploy_file(
+                src_script,
+                autoloop_dir / script_name,
+                mode=mode,
+                overwrite=True,
+                executable=True,
+                dry_run=dry_run,
+                actions=actions,
+            )
+    hunt_src = repo_root / "references" / "autoloop-review-hunt.md"
+    if hunt_src.is_file():
+        _deploy_file(
+            hunt_src,
+            autoloop_dir / "review-hunt.md",
+            mode=mode,
+            overwrite=True,
+            executable=False,
+            dry_run=dry_run,
+            actions=actions,
+        )
 
 
 def install(args: argparse.Namespace) -> list[str]:
@@ -288,7 +404,24 @@ def install(args: argparse.Namespace) -> list[str]:
         home / ".gemini" / "config" / "skills",
         home / ".gemini" / "antigravity-cli" / "skills",
     )
-    for skill in CORE_SKILLS:
+    openspec_repo_arg = getattr(args, "openspec_repo", None)
+    use_spec_lite = bool(getattr(args, "use_spec_lite", False))
+    if openspec_repo_arg and use_spec_lite:
+        raise SystemExit("Cannot combine --openspec-repo and --use-spec-lite")
+
+    existing_openspec_wrapper = harness_skills / "openspec-superpower-change"
+    keep_existing_openspec = (
+        not openspec_repo_arg
+        and not use_spec_lite
+        and (existing_openspec_wrapper / "SKILL.md").is_file()
+        and any((r / "openspec-superpower-change").exists() for r in agy_skill_roots)
+    )
+    use_openspec_track3 = bool(openspec_repo_arg) or keep_existing_openspec
+
+    skills_to_mount = tuple(
+        s for s in CORE_SKILLS if not (use_openspec_track3 and s == "spec-lite")
+    )
+    for skill in skills_to_mount:
         src_dir = REPO_ROOT / "skills" / skill
         store_dir = harness_skills / skill
         _deploy_dir_link(src_dir, store_dir, mode=mode, overwrite=True, dry_run=dry_run, actions=actions)
@@ -298,6 +431,39 @@ def install(args: argparse.Namespace) -> list[str]:
                 root / skill,
                 mode="symlink",
                 overwrite=True,
+                dry_run=dry_run,
+                actions=actions,
+            )
+
+    if openspec_repo_arg:
+        _deploy_openspec_wrapper(
+            Path(openspec_repo_arg),
+            home,
+            mode=mode,
+            dry_run=dry_run,
+            actions=actions,
+        )
+    elif keep_existing_openspec:
+        for root in agy_skill_roots:
+            _deploy_dir_link(
+                existing_openspec_wrapper,
+                root / "openspec-superpower-change",
+                mode="symlink",
+                overwrite=True,
+                dry_run=dry_run,
+                actions=actions,
+            )
+            _detach_skill_path(
+                root / "spec-lite",
+                reason="preserved active openspec-superpower-change mount",
+                dry_run=dry_run,
+                actions=actions,
+            )
+    else:
+        for root in agy_skill_roots:
+            _detach_skill_path(
+                root / "openspec-superpower-change",
+                reason="switched to standalone spec-lite",
                 dry_run=dry_run,
                 actions=actions,
             )
@@ -332,6 +498,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--force", action="store_true", help="Overwrite existing GEMINI.md / AGENTS.md / models.json / policy")
     ap.add_argument("--with-policy", action="store_true", help="Copy harness-policy.example.json to harness-policy.json")
+    ap.add_argument(
+        "--openspec-repo",
+        default=None,
+        help="Optional local path to codebyelvis/openspec-superpower-change to mount as clean 4-entry wrapper (replaces spec-lite in AGY discovery roots)",
+    )
+    ap.add_argument(
+        "--use-spec-lite",
+        action="store_true",
+        help="Explicitly switch Track-3 change gate back to built-in standalone spec-lite (detaches openspec-superpower-change links)",
+    )
     ap.add_argument(
         "--link-agents-shared",
         action="store_true",

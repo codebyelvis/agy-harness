@@ -135,3 +135,55 @@ Author: elvis
   ]
 }
 ```
+
+### sim-local-pre-mr-dual-arbiter: 双路盲审与中立对抗 Arbiter Pre-MR 引擎及零 Opus 分层路由
+
+```json
+{
+  "schema": "agy-sim/v1",
+  "id": "sim-local-pre-mr-dual-arbiter",
+  "surface": "config/models.json#pre_mr + skills/autoloop/SKILL.md#pre-mr",
+  "status": "active",
+  "root_cause": "Single-pass pre-MR reviews missed cross-module rolling-upgrade compatibility, snapshot generation isolation, and query/probe budget accounting defects, while default daemon timeouts and missing plugin copy could silently downgrade deployed pre-MR runs.",
+  "origin_anchor": "2026-12-16 Pre-MR dual-blind + adversarial Arbiter engineering rollout (openspec-superpower-change + agy-harness)",
+  "retirement_basis": "",
+  "reopen_condition": "",
+  "attempts": [
+    {
+      "date": "2026-12-16",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Updated models.json defaults to zero-Opus Neon layered routing (fast=gemini-4-carbon:medium, fast_escalated/manual_default=gemini-4-neon:high, pre_mr=gemini-4-neon:xhigh, fallback=claude-sonnet-5-5:high), added optional pre_mr_reviewer/pre_mr_arbiter validation in check_harness.py, and aligned autoloop/SKILL.md and rules-reference.md with dual-blind + neutral Arbiter and 8 conditional hunt lenses.",
+      "predicted": "Local pre-MR signoff catches multi-file architectural, rolling-upgrade, and budget invariants deterministically before PR/MR creation without silent downgrade.",
+      "observed": "fixed: check_harness.py --repo-check, check_privacy.py, and unittest suite verify models.json routing and autoloop contract.",
+      "outcome": "fixed",
+      "ablation_ref": ""
+    }
+  ]
+}
+```
+
+### sim-openspec-change-gate-and-l0-stop-guard: 恢复 `openspec-superpower-change` v2.0 Track 3 挂载支持与 L0 `Stop` 悬空冒号机械守卫
+
+```json
+{
+  "schema": "agy-sim/v1",
+  "id": "sim-openspec-change-gate-and-l0-stop-guard",
+  "surface": "hooks/harness-guard.py#evaluate_stop + scripts/install.py#openspec-repo + scripts/check_harness.py#TRACK3_GATE_SKILLS",
+  "status": "active",
+  "root_cause": "Two recurring failure modes surfaced in production use: (1) retiring openspec-superpower-change unconditionally in check_harness.py prevented mounting its v2.0 pre-implementation Proposal Review and Pre-Mortem gate while keeping standalone spec-lite fallback; (2) models occasionally ended NO_TOOL_CALL turns immediately after a dangling lead-in colon without emitting options or ask_question.",
+  "origin_anchor": "2026-12-16 AGY Harness Track-3 restoration and transcript dangling-colon backtest (2/2 TP, 0/2711 FP)",
+  "retirement_basis": "",
+  "reopen_condition": "",
+  "attempts": [
+    {
+      "date": "2026-12-16",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Removed openspec-superpower-change from RETIRED_SKILLS, added install.py --openspec-repo clean 4-entry wrapper deployment and mutually exclusive Track-3 slot validation in check_harness.py, added default protected_repos forbidden_dirs=['openspec'], and implemented flat L0 Stop hook (--event stop) with 128 KB tail read, USER_INPUT turn boundary, transcript_full.jsonl fallback, and continuationActive=False anti-loop bound.",
+      "predicted": "Users can run standalone spec-lite or mount full openspec-superpower-change v2.0 cleanly, protected repos block openspec/** writes mechanically, and dangling-colon empty turns trigger one-shot continuation with zero false positives.",
+      "observed": "fixed: verified via check_harness.py --repo-check, isolated install tests (standalone and --openspec-repo), and comprehensive Stop/protected_repos unit tests.",
+      "outcome": "fixed",
+      "ablation_ref": ""
+    }
+  ]
+}
+```

@@ -30,7 +30,7 @@
 | 场景 | 硬约束 / 入口 | 细则 |
 | --- | --- | --- |
 | 日常闭环 / 提 MR | `autoloop` Skill（路由真源见 `models.json`） | `#autoloop` |
-| 重变更 / 深挖 / 并行深研 / 接力 | `spec-lite` / `deep-probe` / `deep-research` / `handoff-new-window` Skill | — |
+| 新功能/API/Schema/生命周期/状态机/权限/跨模块/写spec / 深挖 / 深研 / 接力 | `openspec-superpower-change`（独立精简回退 `spec-lite`）/ `deep-probe` / `deep-research` / `handoff-new-window` | `#openspec` |
 | 独立只读审查 | `~/.gemini/antigravity-cli/bin/agy-readonly-review`（禁双跑） | `#review` |
 | 提交与 MR 规范 | 本地 commit 后过文本校验 + 单次独立预审再 push；中性词 | `#commit` |
 | 维护 Harness | 改 `GEMINI.md` 或 `~/.gemini/harness/` 前读 `docs/SIM.md`、后跑 `check_harness.py` | `#sim` |

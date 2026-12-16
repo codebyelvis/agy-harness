@@ -182,7 +182,7 @@ class HarnessGuardTests(unittest.TestCase):
                 ],
             }
 
-            # Protected repo blocks AI docs, allows source code
+            # Protected repo blocks AI docs (including openspec/** by default), allows source code
             self.assertEqual(
                 self._eval("write_file", {"Path": str(root / "demo-svc" / "AGENTS.md")}, policy=policy)["decision"],
                 "deny",
@@ -192,6 +192,35 @@ class HarnessGuardTests(unittest.TestCase):
                     "write_file", {"Path": str(root / "demo-svc-wt1" / "docs" / "req" / "r1.md")}, policy=policy
                 )["decision"],
                 "deny",
+            )
+            self.assertEqual(
+                self._eval(
+                    "write_file",
+                    {"Path": str(root / "demo-svc" / "openspec" / "changes" / "c1" / "proposal.md")},
+                    policy=policy,
+                )["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                self._eval("write_file", {"Path": str(wb / "specs" / "c1" / "proposal.md")}, policy=policy)["decision"],
+                "allow",
+            )
+            allow_openspec_policy = {
+                "protected_repos": [
+                    {
+                        "name": "demo-svc",
+                        "dir_markers": ["demo-svc"],
+                        "forbidden_dirs": [],
+                    }
+                ]
+            }
+            self.assertEqual(
+                self._eval(
+                    "write_file",
+                    {"Path": str(root / "demo-svc" / "openspec" / "changes" / "c1" / "proposal.md")},
+                    policy=allow_openspec_policy,
+                )["decision"],
+                "allow",
             )
             self.assertEqual(
                 self._eval("write_file", {"Path": str(root / "demo-svc" / "src" / "App.java")}, policy=policy)[
@@ -318,6 +347,129 @@ class HarnessGuardTests(unittest.TestCase):
             p2 = subprocess.run([str(guard_script)], input=payload, text=True, capture_output=True, env=env)
             self.assertEqual(p2.returncode, 0)
             self.assertEqual(json.loads(p2.stdout)["decision"], "deny")
+
+    def test_stop_hook_dangling_colon_and_edge_cases(self):
+        guard_script = REPO_ROOT / "hooks" / "harness-guard.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tp = root / "transcript.jsonl"
+            full_tp = root / "transcript_full.jsonl"
+
+            def _write_jsonl(path: Path, recs: list[dict]) -> None:
+                path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+
+            def _stop_payload(**extra) -> str:
+                base = {
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "continuationActive": False,
+                    "transcriptPath": str(tp),
+                }
+                base.update(extra)
+                return json.dumps(base, ensure_ascii=False)
+
+            # 1. Dangling lead-in colon -> continue
+            _write_jsonl(tp, [
+                {"type": "USER_INPUT", "step_index": 1, "content": "帮我改下配置"},
+                {"type": "PLANNER_RESPONSE", "step_index": 2, "content": "动手前请拍板以下 3 个边界选择："},
+            ])
+            res_lead = guard.evaluate_stop(_stop_payload())
+            self.assertEqual(res_lead.get("decision"), "continue")
+
+            # 2. Dangling list label -> continue
+            _write_jsonl(tp, [
+                {"type": "USER_INPUT", "step_index": 1, "content": "继续"},
+                {"type": "PLANNER_RESPONSE", "step_index": 2, "content": "已完成排查。\n\n1. 待确认事项："},
+            ])
+            self.assertEqual(guard.evaluate_stop(_stop_payload()).get("decision"), "continue")
+
+            # 3. Anti-loop: continuationActive=True -> {}
+            self.assertEqual(guard.evaluate_stop(_stop_payload(continuationActive=True)), {})
+
+            # 4. CLI --event stop with AGY_READONLY_REVIEW=1 / HARNESS_GUARD_BYPASS=1 strictly emits {}
+            for env_flag in ("AGY_READONLY_REVIEW", "HARNESS_GUARD_BYPASS"):
+                env = dict(os.environ)
+                env[env_flag] = "1"
+                p = subprocess.run(
+                    [str(guard_script), "--event", "stop"],
+                    input=_stop_payload(),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                )
+                self.assertEqual(p.returncode, 0)
+                self.assertEqual(json.loads(p.stdout), {}, f"{env_flag}=1 must emit empty dict on Stop")
+
+            # 5. tool_calls present -> {}
+            _write_jsonl(tp, [
+                {"type": "USER_INPUT", "step_index": 1, "content": "问我"},
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 2,
+                    "content": "请拍板以下 2 个选项：",
+                    "tool_calls": [{"name": "ask_question"}],
+                },
+            ])
+            self.assertEqual(guard.evaluate_stop(_stop_payload()), {})
+
+            # 6. Safe negatives: fenced code, 4-space indented line, emoji, URI, timestamp -> {}
+            for safe_text in (
+                "```text\n请确认以下方案：\n```",
+                "    1. 待确认事项：",
+                "已全部完成 :tada:",
+                "协议前缀示例 https:",
+                "时间戳示例 12:30:",
+            ):
+                _write_jsonl(tp, [
+                    {"type": "USER_INPUT", "step_index": 1, "content": "ok"},
+                    {"type": "PLANNER_RESPONSE", "step_index": 2, "content": safe_text},
+                ])
+                self.assertEqual(guard.evaluate_stop(_stop_payload()), {}, f"False positive on: {safe_text!r}")
+
+            # 7. Turn boundary isolation: prior turn dangling colon does not affect new turn
+            _write_jsonl(tp, [
+                {"type": "USER_INPUT", "step_index": 1, "content": "turn 1"},
+                {"type": "PLANNER_RESPONSE", "step_index": 2, "content": "请确认以下方案："},
+                {"type": "USER_INPUT", "step_index": 3, "content": "turn 2"},
+                {"type": "PLANNER_RESPONSE", "step_index": 4, "content": "已完成修改并通过测试。"},
+            ])
+            self.assertEqual(guard.evaluate_stop(_stop_payload()), {})
+
+            # 8. Large > 16 KB single JSONL line handled by 128 KB tail window
+            big_prefix = "详情说明：" + ("A" * 20_000) + "\n\n"
+            _write_jsonl(tp, [
+                {"type": "USER_INPUT", "step_index": 1, "content": "big"},
+                {"type": "PLANNER_RESPONSE", "step_index": 2, "content": big_prefix + "请先确认以下 2 个范围边界："},
+            ])
+            self.assertEqual(guard.evaluate_stop(_stop_payload()).get("decision"), "continue")
+
+            # 9. truncated_fields fallback to transcript_full.jsonl (+ fail-open when step_index is None)
+            _write_jsonl(tp, [
+                {"type": "USER_INPUT", "step_index": 10, "content": "trunc"},
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 11,
+                    "content": "truncated preview...",
+                    "truncated_fields": ["content"],
+                },
+            ])
+            _write_jsonl(full_tp, [
+                {"type": "PLANNER_RESPONSE", "step_index": 11, "content": "长文本分析...\n请拍板以下 2 个方案："},
+            ])
+            self.assertEqual(guard.evaluate_stop(_stop_payload()).get("decision"), "continue")
+
+            _write_jsonl(tp, [
+                {"type": "USER_INPUT", "content": "no-step-index"},
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "content": "truncated preview...",
+                    "truncated_fields": ["content"],
+                },
+            ])
+            _write_jsonl(full_tp, [
+                {"type": "PLANNER_RESPONSE", "content": "请拍板以下 2 个方案："},
+            ])
+            self.assertEqual(guard.evaluate_stop(_stop_payload()), {})
 
 
 class ReadonlyReviewGuardTests(unittest.TestCase):
@@ -505,6 +657,11 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
             self.assertIn("custom-hook", merged_hooks)
             self.assertIn("readonly-review-guard", merged_hooks)
             self.assertIn("harness-guard", merged_hooks)
+            stop_entries = merged_hooks["harness-guard"].get("Stop")
+            self.assertIsInstance(stop_entries, list)
+            self.assertEqual(len(stop_entries), 1)
+            self.assertNotIn("hooks", stop_entries[0])
+            self.assertIn("--event stop", stop_entries[0]["command"])
 
             # check_harness passes on freshly installed isolated home
             errs, size = chk_mod.check_runtime_home(fake_home)
@@ -563,9 +720,18 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
             errs2, _ = chk_mod.check_runtime_home(fake_home)
             self.assertEqual(errs2, [], f"Unexpected errors after symlink detach refresh: {errs2}")
 
-            # Verify check_runtime_home rejects non-wildcard matcher and non-dict hooks.json
+            # Verify check_runtime_home rejects grouped Stop wrapper, non-wildcard PreToolUse matcher, and non-dict hooks.json
             hooks_p = fake_home / ".gemini" / "config" / "hooks.json"
-            hooks_data = json.loads(hooks_p.read_text(encoding="utf-8"))
+            hooks_orig = hooks_p.read_text(encoding="utf-8")
+            hooks_grouped_stop = json.loads(hooks_orig)
+            hooks_grouped_stop["harness-guard"]["Stop"] = [
+                {"matcher": "*", "hooks": hooks_grouped_stop["harness-guard"]["Stop"]}
+            ]
+            hooks_p.write_text(json.dumps(hooks_grouped_stop), encoding="utf-8")
+            errs_bad_stop, _ = chk_mod.check_runtime_home(fake_home)
+            self.assertTrue(any("flat list items" in e for e in errs_bad_stop), errs_bad_stop)
+
+            hooks_data = json.loads(hooks_orig)
             hooks_data["harness-guard"]["PreToolUse"][0]["matcher"] = "read_file"
             hooks_p.write_text(json.dumps(hooks_data), encoding="utf-8")
             errs_bad_matcher, _ = chk_mod.check_runtime_home(fake_home)
@@ -575,6 +741,115 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 errs_bad_root, _ = chk_mod.check_runtime_home(fake_home)
             self.assertTrue(any("root must be a JSON object" in e for e in errs_bad_root), errs_bad_root)
+
+    def test_install_with_openspec_repo_wrapper_and_track3_exclusivity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            mock_repo = root / "openspec-superpower-change"
+            (mock_repo / "references").mkdir(parents=True)
+            (mock_repo / "scripts").mkdir(parents=True)
+            (mock_repo / "templates").mkdir(parents=True)
+            (mock_repo / "tests").mkdir(parents=True)
+            (mock_repo / ".git").mkdir(parents=True)
+            (mock_repo / "SKILL.md").write_text(
+                "---\nname: openspec-superpower-change\ndescription: Track 3 change gate.\n---\n\n# Gate\n",
+                encoding="utf-8",
+            )
+            (mock_repo / "references" / "autoloop-review-hunt.md").write_text("# Hunt\n", encoding="utf-8")
+            for script_name in ("autoloop_ctl.py", "gov_runner.py", "pre_mr_review.py", "check_commit_text.py"):
+                p = mock_repo / "scripts" / script_name
+                p.write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+
+            # First standalone install mounts spec-lite
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(inst_mod.main(["--home", str(fake_home), "--mode", "symlink"]), 0)
+            self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "spec-lite").exists())
+
+            # Pre-seed stale extra entries inside wrapper_dir to verify pruning leaves exact 4 entries
+            wrapper = fake_home / ".gemini" / "harness" / "skills" / "openspec-superpower-change"
+            (wrapper / ".git").mkdir(parents=True)
+            (wrapper / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (wrapper / "stale.txt").write_text("old\n", encoding="utf-8")
+
+            # Upgrading with --openspec-repo cleanly switches Track-3 gate and prunes wrapper extras
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    inst_mod.main(
+                        ["--home", str(fake_home), "--mode", "symlink", "--openspec-repo", str(mock_repo)]
+                    ),
+                    0,
+                )
+
+            self.assertEqual(
+                sorted(p.name for p in wrapper.iterdir()),
+                ["SKILL.md", "references", "scripts", "templates"],
+            )
+            self.assertFalse((fake_home / ".gemini" / "config" / "skills" / "spec-lite").exists())
+            self.assertFalse((fake_home / ".gemini" / "antigravity-cli" / "skills" / "spec-lite").exists())
+            self.assertTrue((fake_home / ".gemini" / "harness" / "autoloop" / "pre_mr_review.py").is_symlink())
+            self.assertTrue((fake_home / ".gemini" / "harness" / "autoloop" / "review-hunt.md").is_symlink())
+
+            errs, _ = chk_mod.check_runtime_home(fake_home)
+            self.assertEqual(errs, [], f"Unexpected --openspec-repo runtime errors: {errs}")
+
+            # Bare refresh without --openspec-repo preserves active openspec-superpower-change without mounting spec-lite
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(inst_mod.main(["--home", str(fake_home), "--mode", "symlink"]), 0)
+            self.assertFalse((fake_home / ".gemini" / "config" / "skills" / "spec-lite").exists())
+            self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "openspec-superpower-change").exists())
+            errs_refresh, _ = chk_mod.check_runtime_home(fake_home)
+            self.assertEqual(errs_refresh, [], f"Bare refresh after --openspec-repo failed: {errs_refresh}")
+
+            # Copy mode deploys review-hunt.md as a real file so HUNT_REF fallback works without symlinks
+            copy_home = root / "copy-home"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    inst_mod.main(
+                        ["--home", str(copy_home), "--mode", "copy", "--openspec-repo", str(mock_repo)]
+                    ),
+                    0,
+                )
+            copied_hunt = copy_home / ".gemini" / "harness" / "autoloop" / "review-hunt.md"
+            self.assertTrue(copied_hunt.is_file() and not copied_hunt.is_symlink())
+            self.assertEqual(chk_mod.check_runtime_home(copy_home)[0], [])
+
+            # Explicit --use-spec-lite cleanly switches back and detaches openspec-superpower-change
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(inst_mod.main(["--home", str(fake_home), "--mode", "symlink", "--use-spec-lite"]), 0)
+            self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "spec-lite").exists())
+            self.assertFalse((fake_home / ".gemini" / "config" / "skills" / "openspec-superpower-change").exists())
+            self.assertFalse(
+                (fake_home / ".gemini" / "antigravity-cli" / "skills" / "openspec-superpower-change").exists()
+            )
+            self.assertEqual(chk_mod.check_runtime_home(fake_home)[0], [])
+
+            # Combining --openspec-repo and --use-spec-lite must fail closed
+            with self.assertRaises(SystemExit):
+                inst_mod.main(
+                    ["--home", str(fake_home), "--openspec-repo", str(mock_repo), "--use-spec-lite"]
+                )
+
+            # Cross-root mismatch (openspec in config/skills, spec-lite in antigravity-cli/skills) must fail check
+            cfg_spec = fake_home / ".gemini" / "config" / "skills" / "spec-lite"
+            cfg_spec.unlink()
+            (fake_home / ".gemini" / "config" / "skills" / "openspec-superpower-change").symlink_to(wrapper)
+            errs_cross, _ = chk_mod.check_runtime_home(fake_home)
+            self.assertTrue(any("Inconsistent Track-3" in e for e in errs_cross), errs_cross)
+
+            # Same-root overlap must also fail check
+            cfg_spec.symlink_to((REPO_ROOT / "skills" / "spec-lite").resolve())
+            errs_overlap, _ = chk_mod.check_runtime_home(fake_home)
+            self.assertTrue(any("Overlapping Track-3" in e for e in errs_overlap), errs_overlap)
+
+            # Optional pre_mr_reviewer / pre_mr_arbiter validation in models.json
+            models_p = fake_home / ".gemini" / "harness" / "config" / "models.json"
+            mcfg = json.loads(models_p.read_text(encoding="utf-8"))
+            mcfg["pre_mr_reviewer"] = "antigravity/gemini-4-neon:xhigh"
+            mcfg["pre_mr_arbiter"] = "-bad-flag"
+            models_p.write_text(json.dumps(mcfg), encoding="utf-8")
+            m_errs = chk_mod.check_models_config(models_p)
+            self.assertTrue(any("pre_mr_arbiter" in e for e in m_errs), m_errs)
 
     def test_same_path_deploy_guards_against_self_deletion(self):
         with tempfile.TemporaryDirectory() as tmp:

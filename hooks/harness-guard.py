@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""AGY Harness 2.0 L0 PreToolUse mechanical guard (policy-driven & machine-portable).
+"""AGY Harness 2.0 L0 PreToolUse & Stop mechanical guard (policy-driven & machine-portable).
 
 Author: elvis
 Deterministic, low-latency checks for boundaries native permissions.deny does not cover:
-1. Built-in: block direct write/shell tampering of autoloop `scope-locks/` files.
-2. Built-in: yield immediately when AGY_READONLY_REVIEW=1 (defer to readonly-review-guard.sh).
-3. Policy-driven (~/.gemini/harness/config/harness-policy.json or HARNESS_POLICY_PATH):
-   - `protected_repos`: block writing AI process/rule docs into designated repositories.
+1. Built-in (PreToolUse): block direct write/shell tampering of autoloop `scope-locks/` files.
+2. Built-in (PreToolUse): yield immediately when AGY_READONLY_REVIEW=1 (defer to readonly-review-guard.sh).
+3. Built-in (Stop, `--event stop`): mechanically intercept dangling-colon `NO_TOOL_CALL` replies once per turn (`continuationActive=False`); always emit `{}` on allow/bypass/error.
+4. Policy-driven (~/.gemini/harness/config/harness-policy.json or HARNESS_POLICY_PATH):
+   - `protected_repos`: block writing AI process/rule docs (including `openspec/**` by default) into designated repositories.
    - `workbench_isolation`: block cross-project writes (direct or via obsidian CLI) into a dedicated workbench.
    - `required_build_tools`: enforce pinned build binary and required flags (e.g., Maven settings).
    - `blocked_commands`: block retired or dormant review CLI invocations (e.g., `pi -p`).
@@ -66,6 +67,9 @@ DEFAULT_FORBIDDEN_DOCS_SUBDIRS = frozenset({
     "superpowers",
     "iteration",
     "design",
+})
+DEFAULT_FORBIDDEN_DIRS = frozenset({
+    "openspec",
 })
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n", "(", ")"})
@@ -311,12 +315,17 @@ def _git_common_dir_has_marker(target_path: Path, markers: list[str]) -> bool:
 
 
 def _is_forbidden_process_doc(
-    target_path: Path, forbidden_basenames: frozenset[str], forbidden_docs_subdirs: frozenset[str]
+    target_path: Path,
+    forbidden_basenames: frozenset[str],
+    forbidden_docs_subdirs: frozenset[str],
+    forbidden_dirs: frozenset[str] = DEFAULT_FORBIDDEN_DIRS,
 ) -> bool:
     name_low = target_path.name.lower()
     if name_low in forbidden_basenames or (name_low.startswith("handoff-") and name_low.endswith(".md")):
         return True
     parts_low = [p.lower() for p in target_path.parts]
+    if forbidden_dirs and any(p in forbidden_dirs for p in parts_low):
+        return True
     for idx in range(len(parts_low) - 1):
         if parts_low[idx] == "docs" and parts_low[idx + 1] in forbidden_docs_subdirs:
             return True
@@ -412,7 +421,9 @@ def _check_single_write_path(resolved: Path, cwd: str, policy: dict[str, Any], h
         subdirs = frozenset(
             str(x).lower() for x in (repo_rule.get("forbidden_docs_subdirs") or DEFAULT_FORBIDDEN_DOCS_SUBDIRS)
         )
-        if not _is_forbidden_process_doc(resolved, basenames, subdirs):
+        raw_fdirs = repo_rule.get("forbidden_dirs")
+        fdirs = DEFAULT_FORBIDDEN_DIRS if raw_fdirs is None else frozenset(str(x).lower() for x in raw_fdirs)
+        if not _is_forbidden_process_doc(resolved, basenames, subdirs, fdirs):
             continue
         if _path_has_marker(resolved, markers) or _git_common_dir_has_marker(resolved, markers):
             redirect = redirect_raw or "an external workbench directory"
@@ -830,8 +841,167 @@ def evaluate(raw: str, policy: dict[str, Any] | None = None) -> dict[str, str]:
     return _allow()
 
 
-def main() -> int:
+STOP_TAIL_BYTES = 131_072
+STOP_FULL_TAIL_BYTES = 262_144
+EMOJI_SHORTCODE_RE = re.compile(r":[A-Za-z0-9_+-]{1,32}:$")
+TRAILING_URI_OR_TIME_RE = re.compile(r"(?:https?|file|ssh|git):$|\b\d{1,2}:\d{2}:$", re.IGNORECASE)
+DANGLING_LEADIN_RE = re.compile(
+    r"(?:请|以下|如下|待你|需要你|先|确认|拍板|选择|决定).*"
+    r"(?:拍板|确认|选择|决定|回答|问题|选项|边界|事项|方案|步骤|清单|参数|范围|配置)\s*[:：]$"
+)
+DANGLING_LABEL_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+\S.{0,48}[:：]$")
+
+
+def _read_tail_jsonl(path: Path, max_bytes: int) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    size = path.stat().st_size
+    if size <= 0:
+        return []
+    with path.open("rb") as fh:
+        offset = max(0, size - max_bytes)
+        if offset > 0:
+            fh.seek(offset)
+        chunk = fh.read()
+    if offset > 0:
+        nl = chunk.find(b"\n")
+        if nl == -1:
+            return []
+        chunk = chunk[nl + 1 :]
+    records: list[dict[str, Any]] = []
+    for raw_ln in chunk.splitlines():
+        ln = raw_ln.strip()
+        if not ln or not ln.startswith(b"{"):
+            continue
+        try:
+            obj = json.loads(ln.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            records.append(obj)
+    return records
+
+
+def _has_dangling_colon(content: str) -> bool:
+    if not isinstance(content, str) or not content.strip():
+        return False
+    in_fence = False
+    fence_marker = ""
+    last_nonempty_raw = ""
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker
+            elif marker == fence_marker:
+                in_fence = False
+                fence_marker = ""
+        if stripped:
+            last_nonempty_raw = line
+    if in_fence or not last_nonempty_raw:
+        return False
+    if last_nonempty_raw.startswith(("    ", "\t")):
+        return False
+    tail = last_nonempty_raw.strip()
+    if tail.startswith(("```", "~~~")) or not tail.endswith((":", "：")):
+        return False
+    if tail.endswith(":") and (EMOJI_SHORTCODE_RE.search(tail) or TRAILING_URI_OR_TIME_RE.search(tail)):
+        return False
+    return bool(DANGLING_LEADIN_RE.search(tail) or DANGLING_LABEL_RE.match(tail))
+
+
+def evaluate_stop(raw: str) -> dict[str, str]:
+    if os.environ.get("AGY_READONLY_REVIEW", "0") == "1":
+        return {}
+    if os.environ.get("HARNESS_GUARD_BYPASS", "0") == "1":
+        return {}
+    if not raw or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    ev_name = data.get("hookEventName")
+    if ev_name not in (None, "", "Stop"):
+        return {}
+    if data.get("terminationReason") != "NO_TOOL_CALL":
+        return {}
+    if bool(data.get("continuationActive")):
+        return {}
+    tp_raw = data.get("transcriptPath")
+    if not isinstance(tp_raw, str) or not tp_raw.strip():
+        return {}
+    tp = _expand_path(tp_raw, _resolve_home())
+    records = _read_tail_jsonl(tp, STOP_TAIL_BYTES)
+    if not records:
+        return {}
+
+    turn_records: list[dict[str, Any]] = []
+    for rec in reversed(records):
+        if rec.get("type") == "USER_INPUT":
+            break
+        turn_records.append(rec)
+    turn_records.reverse()
+
+    last_pr: dict[str, Any] | None = None
+    for rec in reversed(turn_records):
+        if rec.get("type") == "PLANNER_RESPONSE":
+            last_pr = rec
+            break
+    if last_pr is None or last_pr.get("tool_calls"):
+        return {}
+
+    content = last_pr.get("content")
+    trunc_fields = last_pr.get("truncated_fields")
+    if isinstance(trunc_fields, list) and "content" in trunc_fields:
+        target_idx = last_pr.get("step_index")
+        if target_idx is None:
+            return {}
+        full_tp = tp.with_name("transcript_full.jsonl")
+        resolved_full = None
+        for frec in reversed(_read_tail_jsonl(full_tp, STOP_FULL_TAIL_BYTES)):
+            if frec.get("step_index") == target_idx and frec.get("type") == "PLANNER_RESPONSE":
+                resolved_full = frec.get("content")
+                break
+        if not isinstance(resolved_full, str):
+            return {}
+        content = resolved_full
+
+    if not isinstance(content, str) or not _has_dangling_colon(content):
+        return {}
+    return {
+        "decision": "continue",
+        "reason": (
+            "检测到上一条回复在末尾悬空冒号处提前结束（NO_TOOL_CALL），既未发出 ask_question 工具调用，"
+            "也未在正文输出具体选项或列表内容。请立即在正文补全编号选项（标注推荐项）或发出对应工具调用，禁止留空结束。"
+        ),
+    }
+
+
+def _parse_event_arg(argv: list[str]) -> str:
+    for idx, tok in enumerate(argv):
+        if tok == "--event" and idx + 1 < len(argv):
+            return argv[idx + 1].strip().lower()
+        if tok.startswith("--event="):
+            return tok.split("=", 1)[1].strip().lower()
+    return ""
+
+
+def main(argv: list[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    event_mode = _parse_event_arg(args_list)
     raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    if event_mode == "stop":
+        try:
+            res = evaluate_stop(raw)
+        except Exception:
+            res = {}
+        sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+        return 0
     try:
         res = evaluate(raw)
     except Exception:

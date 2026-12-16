@@ -27,6 +27,13 @@
         ],
         "matcher": "*"
       }
+    ],
+    "Stop": [
+      {
+        "command": "$HOME/.gemini/harness/hooks/harness-guard.py --event stop",
+        "timeout": 5,
+        "type": "command"
+      }
     ]
   }
 }

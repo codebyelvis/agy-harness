@@ -5,12 +5,12 @@ Author: elvis
 Supports two modes:
 1. Default runtime check (`--home <dir>`, default `$HOME`):
    - L1 GEMINI.md byte budget hard ceiling (<= 3,500 bytes, zero retired residue).
-   - L0 hooks.json integrity (readonly-review-guard + harness-guard active) & agy-readonly-review SHA-256 check.
+   - L0 hooks.json integrity (readonly-review-guard + harness-guard PreToolUse & flat Stop active) & agy-readonly-review SHA-256 check.
    - models.json well-formed model spec validation.
-   - AGY skill discovery directories clean: 5 orthogonal core skills linked cleanly, no dangling symlinks.
+   - AGY skill discovery directories clean: 4 base core skills + 1 Track-3 change gate (`openspec-superpower-change` recommended or standalone `spec-lite`), no dangling symlinks.
 2. Repository check (`--repo-check`):
-   - Validates this repository's shipped templates, models.json, PINNED_SHA256 consistency,
-     hook permissions, and all 5 SKILL.md frontmatters without touching $HOME.
+   - Validates this repository's shipped templates, models.json, hooks.example.json, PINNED_SHA256 consistency,
+     hook permissions, and all 5 bundled SKILL.md frontmatters without touching $HOME.
 """
 from __future__ import annotations
 
@@ -22,11 +22,22 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GEMINI_MD_BYTE_LIMIT = 3500
+BASE_CORE_SKILLS = (
+    "autoloop",
+    "deep-probe",
+    "deep-research",
+    "handoff-new-window",
+)
+TRACK3_GATE_SKILLS = (
+    "openspec-superpower-change",
+    "spec-lite",
+)
 REQUIRED_CORE_SKILLS = (
     "autoloop",
     "spec-lite",
@@ -41,7 +52,6 @@ HARNESS_ONLY_SKILLS = frozenset({
     "handoff-new-window",
 })
 RETIRED_SKILLS = frozenset({
-    "openspec-superpower-change",
     "codex-brief-antigravity-review",
     "gemini-pro-speed",
     "grok-cc",
@@ -95,6 +105,30 @@ def _command_matches_path(raw_cmd: object, expected: Path, home: Path) -> bool:
     return Path(expanded).resolve() == expected.resolve()
 
 
+def _stop_command_matches(raw_cmd: object, expected: Path, home: Path) -> bool:
+    if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+        return False
+    expanded = raw_cmd.strip().replace("$HOME", str(home))
+    try:
+        parts = shlex.split(expanded)
+    except ValueError:
+        return False
+    if not parts:
+        return False
+    script_tok = parts[0]
+    if script_tok.startswith("~/"):
+        script_tok = str(home / script_tok[2:])
+    if Path(script_tok).resolve() != expected.resolve():
+        return False
+    rest = parts[1:]
+    if "--event=stop" in rest:
+        return True
+    for i, tok in enumerate(rest):
+        if tok == "--event" and i + 1 < len(rest) and rest[i + 1].strip().lower() == "stop":
+            return True
+    return False
+
+
 def _load_python_script(mod_name: str, script_path: Path):
     loader = importlib.machinery.SourceFileLoader(mod_name, str(script_path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -136,8 +170,9 @@ def check_models_config(models_json: Path) -> list[str]:
         val = cfg.get(key)
         if not _is_valid_model_spec(val):
             errs.append(f"{models_json}: missing or invalid model spec for {key!r}: {val!r}")
-    if "manual_default" in cfg and not _is_valid_model_spec(cfg.get("manual_default")):
-        errs.append(f"{models_json}: invalid model spec for 'manual_default': {cfg.get('manual_default')!r}")
+    for opt_key in ("manual_default", "pre_mr_reviewer", "pre_mr_arbiter"):
+        if opt_key in cfg and not _is_valid_model_spec(cfg.get(opt_key)):
+            errs.append(f"{models_json}: invalid model spec for {opt_key!r}: {cfg.get(opt_key)!r}")
     if "manual_override_effort" in cfg and not isinstance(cfg.get("manual_override_effort"), bool):
         errs.append(f"{models_json}: 'manual_override_effort' must be a boolean")
     return errs
@@ -337,6 +372,22 @@ def check_runtime_home(home: Path) -> tuple[list[str], int]:
                 )
                 if not found:
                     errs.append(f"harness-guard PreToolUse wildcard handler mismatch in {hooks_json}")
+                stop_entries = hg.get("Stop")
+                if not isinstance(stop_entries, list) or not stop_entries:
+                    errs.append(f"harness-guard Stop flat handler missing in {hooks_json}")
+                else:
+                    if any(isinstance(h, dict) and "hooks" in h for h in stop_entries):
+                        errs.append(
+                            f"harness-guard Stop handler in {hooks_json} must use flat list items (no nested 'hooks' wrapper)"
+                        )
+                    stop_found = any(
+                        isinstance(h, dict)
+                        and h.get("type") == "command"
+                        and _stop_command_matches(h.get("command"), guard_script, home)
+                        for h in stop_entries
+                    )
+                    if not stop_found:
+                        errs.append(f"harness-guard Stop `--event stop` handler mismatch in {hooks_json}")
 
     if not agy_review_bin.is_file():
         errs.append(f"Missing controlled review launcher: {agy_review_bin}")
@@ -353,6 +404,7 @@ def check_runtime_home(home: Path) -> tuple[list[str], int]:
         home / ".gemini" / "config" / "skills",
         home / ".gemini" / "antigravity-cli" / "skills",
     )
+    cross_root_track3: set[str] = set()
     for root in skill_roots:
         if not root.is_dir():
             errs.append(f"Skill root missing: {root}")
@@ -360,15 +412,32 @@ def check_runtime_home(home: Path) -> tuple[list[str], int]:
         for entry in root.iterdir():
             if entry.is_symlink() and not entry.exists():
                 errs.append(f"Dangling skill symlink: {entry} -> {os.readlink(entry)}")
-        for name in REQUIRED_CORE_SKILLS:
+        for name in BASE_CORE_SKILLS:
             link = root / name
             if not link.exists():
                 errs.append(f"Missing core skill {name} in {root}")
                 continue
             errs.extend(check_skill_frontmatter(link / "SKILL.md", name))
+        mounted_track3 = [name for name in TRACK3_GATE_SKILLS if (root / name).exists()]
+        cross_root_track3.update(mounted_track3)
+        if not mounted_track3:
+            errs.append(
+                f"Missing Track-3 change-gate skill (expected 'openspec-superpower-change' or 'spec-lite') in {root}"
+            )
+        elif len(mounted_track3) > 1:
+            errs.append(
+                f"Overlapping Track-3 change-gate skills mounted in {root}: {', '.join(mounted_track3)} (keep one)"
+            )
+        for name in mounted_track3:
+            errs.extend(check_skill_frontmatter(root / name / "SKILL.md", name))
         for retired in RETIRED_SKILLS:
             if (root / retired).exists() or (root / retired).is_symlink():
                 errs.append(f"Retired legacy skill still mounted in {root}: {retired}")
+    if len(cross_root_track3) > 1:
+        errs.append(
+            f"Inconsistent Track-3 change-gate skills across skill roots: {', '.join(sorted(cross_root_track3))} "
+            "(mount the same gate in every skill root)"
+        )
 
     shared_root = home / ".agents" / "skills"
     if shared_root.is_dir():
@@ -395,6 +464,33 @@ def check_repo(repo_root: Path) -> tuple[list[str], int]:
 
     for name in REQUIRED_CORE_SKILLS:
         errs.extend(check_skill_frontmatter(repo_root / "skills" / name / "SKILL.md", name))
+
+    hooks_example = repo_root / "config" / "hooks.example.json"
+    if not hooks_example.is_file():
+        errs.append(f"Missing hooks example: {hooks_example}")
+    else:
+        try:
+            hex_data = json.loads(hooks_example.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errs.append(f"Invalid {hooks_example}: {exc}")
+            hex_data = None
+        if isinstance(hex_data, dict):
+            hg_ex = hex_data.get("harness-guard")
+            stop_ex = hg_ex.get("Stop") if isinstance(hg_ex, dict) else None
+            if not isinstance(stop_ex, list) or not stop_ex:
+                errs.append(f"hooks.example.json missing flat harness-guard.Stop list")
+            elif any(isinstance(h, dict) and "hooks" in h for h in stop_ex):
+                errs.append(f"hooks.example.json harness-guard.Stop must be flat (no nested 'hooks' wrapper)")
+            elif not any(
+                isinstance(h, dict)
+                and h.get("type") == "command"
+                and isinstance(h.get("command"), str)
+                and "--event stop" in h["command"]
+                for h in stop_ex
+            ):
+                errs.append(f"hooks.example.json harness-guard.Stop missing `--event stop` command")
+        elif hex_data is not None:
+            errs.append(f"Invalid {hooks_example}: root must be a JSON object")
 
     for exec_rel in (
         "bin/agy-readonly-review",

@@ -56,10 +56,10 @@ python3 "$CTL" match --cwd "$TARGET_CWD"
 
 ### 3. 后台隔离验证与独立只读审查（`run`）
 ```bash
-# 日常闭环（按 models.json 的 fast 档位审查；触及 .sql/auth/security/permission/migration/mapper/dao/repository/connector（含 *Impl）或真实链路验收自动升格至 fast_escalated + 5 条条件猎杀清单）
+# 日常闭环（按 models.json 的 fast 档位审查；触及 .sql/auth/security/permission/migration/mapper/dao/repository/connector/gateway/executor（含 *Impl）或 SQL 变更模式、真实链路验收自动升格至 fast_escalated + 条件猎杀透镜）
 python3 "$CTL" run --cwd "$TARGET_CWD"
 
-# 提 MR 前严格预审（已获提交授权时先本地 git commit -F 不推送，自动走 models.json 的 pre_mr 档位 + 5 条条件猎杀清单 + commit 门禁）
+# 提 MR 前严格预审（已获提交授权时先本地 git commit -F 不推送，默认走 models.json 的 pre_mr 档位双路独立盲审 + 中立对抗 Arbiter + 8 项条件猎杀透镜 + commit 门禁；可用 --pre-mr-mode auto|dual|single 覆盖）
 python3 "$CTL" run \
   --cwd "$TARGET_CWD" \
   --base-ref "origin/<target_branch>" \

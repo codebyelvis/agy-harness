@@ -19,6 +19,9 @@
         "review",
         "agent-collab",
         "design"
+      ],
+      "forbidden_dirs": [
+        "openspec"
       ]
     }
   ],
