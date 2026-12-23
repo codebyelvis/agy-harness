@@ -36,7 +36,7 @@ description: 极简跨窗口/跨端接力与崩溃会话抢救。支持：(1) �
      5. **验证与收尾**：已跑验证及计数、接收端必跑命令、适用独立审查要求。
 4. **聊天框双交付（≤12 行冷启动块，不重复全文）**：
    先说明落盘路径、模式、`write_authorized`、已停写范围，提示“生成 Prompt 不代表接收端已接管”；再附可复制代码块，与正文权限/路径/模式严格同构：
-   先读 `<abs-handoff-path>` → 跑 `handoff_snapshot.py verify` 核验快照与避让清单 → 仅在 `write_authorized=yes` 且上游授权满足且目标文件通过核验时直接执行 `next_action` → 遵守定案、死胡同与必跑验证命令。
+   首行固定写短标题 `<业务主题>·<当前动作> #<Issue号>`（`≤14` 个汉字、纯中文业务名词前置、编号置底，禁 `GL`/`Bugfix`/`OpenSpec` 等泛词与首行 `@文件`，让新窗口首轮自动生成高辨识度会话名） → 先读 `<abs-handoff-path>` → 跑 `handoff_snapshot.py verify` 核验快照与避让清单 → 仅在 `write_authorized=yes` 且上游授权满足且目标文件通过核验时直接执行 `next_action` → 遵守定案、死胡同与必跑验证命令。
 5. 移交后立即按模式停止写入对应文件。
 
 ## 二、新窗口接手（Receiver）

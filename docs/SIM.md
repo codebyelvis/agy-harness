@@ -187,3 +187,29 @@ Author: elvis
   ]
 }
 ```
+
+### sim-multi-session-hud-and-title-anchor: 多窗口中文业务前置命名与 Checkpoint HUD 低认知负荷拍板协议
+
+```json
+{
+  "schema": "agy-sim/v1",
+  "id": "sim-multi-session-hud-and-title-anchor",
+  "surface": "templates/AGENTS.md + skills/autoloop/SKILL.md + skills/handoff-new-window/SKILL.md + docs/rules-reference.md#delivery",
+  "status": "active",
+  "root_cause": "Concurrent AGY windows truncated low-signal prefixes (GL/GitLab Work Item/Bugfix/OpenSpec) in the narrow sidebar, while gate/approval turns opened with internal pipeline narration (blind-review/Arbiter/skipped-stale match logs), buried shared cluster config mutations inside parentheses, and bundled internal test deployment with external issue @mentions.",
+  "origin_anchor": "2026-12-23 multi-window AGY App UX audit (3+ concurrent active sessions)",
+  "retirement_basis": "",
+  "reopen_condition": "",
+  "attempts": [
+    {
+      "date": "2026-12-23",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Added <=14-char pure-Chinese business-noun-first title recommendation and Checkpoint HUD ([business #Issue | !MR] first-line anchor, standalone warning lines for shared env/external side effects, decoupled internal test vs external @mention tiers with numeric shortcuts) to templates/AGENTS.md, autoloop/SKILL.md, rules-reference.md, and handoff-new-window cold-start prompt header.",
+      "predicted": "Resident GEMINI.md stays untouched within <=3,500 B ceiling, handoff cold-start prompts seed clean auto-titles on Turn 1, and all agy-harness + handoff-new-window contract/privacy checks pass.",
+      "observed": "fixed: check_harness.py --repo-check PASS (GEMINI.md=3170/3500 B), check_privacy.py PASS (0 findings/31 files), agy-harness unittest 16/16 OK, handoff-new-window unittest 15/15 OK.",
+      "outcome": "fixed",
+      "ablation_ref": ""
+    }
+  ]
+}
+```
