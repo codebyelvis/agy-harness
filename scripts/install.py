@@ -386,6 +386,7 @@ def install(args: argparse.Namespace) -> list[str]:
         (REPO_ROOT / "docs" / "architecture.md", home / ".gemini" / "harness" / "docs" / "architecture.md", False),
         (REPO_ROOT / "scripts" / "check_harness.py", home / ".gemini" / "harness" / "scripts" / "check_harness.py", True),
         (REPO_ROOT / "scripts" / "ablation_bench.py", home / ".gemini" / "harness" / "scripts" / "ablation_bench.py", True),
+        (REPO_ROOT / "scripts" / "set_session_title.py", home / ".gemini" / "harness" / "scripts" / "set_session_title.py", True),
     ]
     for src, dst, is_exec in managed_files:
         _deploy_file(

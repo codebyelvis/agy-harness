@@ -912,6 +912,67 @@ def _has_dangling_colon(content: str) -> bool:
     return bool(DANGLING_LEADIN_RE.search(tail) or DANGLING_LABEL_RE.match(tail))
 
 
+def _extract_suggested_title(content: str) -> str:
+    in_fence = False
+    fence_marker = ""
+    pat = re.compile(r"^\s*📌\s*建议标题[：:]\s*(.+?)\s*$")
+    last_hit = ""
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker
+            elif marker == fence_marker:
+                in_fence = False
+                fence_marker = ""
+            continue
+        if in_fence:
+            continue
+        m = pat.match(line)
+        if m:
+            candidate = m.group(1).strip()
+            if candidate and not ("<" in candidate and ">" in candidate):
+                last_hit = candidate
+    return last_hit
+
+
+def _maybe_sync_session_title(data: dict[str, Any], content: str) -> None:
+    try:
+        raw_title = _extract_suggested_title(content)
+        if not raw_title:
+            return
+        cid = data.get("conversationId")
+        if not isinstance(cid, str) or not cid.strip():
+            return
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "set_session_title.py"
+        if not script_path.is_file():
+            return
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("harness_set_session_title", str(script_path))
+        if spec is None or spec.loader is None:
+            return
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        art_dir = data.get("artifactDirectoryPath")
+        state_file = (
+            _expand_path(art_dir.strip(), _resolve_home()) / "scratch" / ".session_title_state.json"
+            if isinstance(art_dir, str) and art_dir.strip()
+            else None
+        )
+        mod.sync_session_title(
+            raw_title,
+            conversation_id=cid.strip(),
+            if_unmanaged=True,
+            state_file=state_file,
+            timeout=1.2,
+            source="stop_hook",
+        )
+    except Exception:
+        return
+
+
 def evaluate_stop(raw: str) -> dict[str, str]:
     if os.environ.get("AGY_READONLY_REVIEW", "0") == "1":
         return {}
@@ -971,7 +1032,10 @@ def evaluate_stop(raw: str) -> dict[str, str]:
             return {}
         content = resolved_full
 
-    if not isinstance(content, str) or not _has_dangling_colon(content):
+    if not isinstance(content, str):
+        return {}
+    _maybe_sync_session_title(data, content)
+    if not _has_dangling_colon(content):
         return {}
     return {
         "decision": "continue",

@@ -194,7 +194,7 @@ Author: elvis
 {
   "schema": "agy-sim/v1",
   "id": "sim-multi-session-hud-and-title-anchor",
-  "surface": "templates/AGENTS.md + skills/autoloop/SKILL.md + skills/handoff-new-window/SKILL.md + docs/rules-reference.md#delivery",
+  "surface": "templates/AGENTS.md + scripts/set_session_title.py + hooks/harness-guard.py#evaluate_stop + scripts/install.py + skills/autoloop/SKILL.md + skills/handoff-new-window/SKILL.md + docs/rules-reference.md#delivery",
   "status": "active",
   "root_cause": "Concurrent AGY windows truncated low-signal prefixes (GL/GitLab Work Item/Bugfix/OpenSpec) in the narrow sidebar, while gate/approval turns opened with internal pipeline narration (blind-review/Arbiter/skipped-stale match logs), buried shared cluster config mutations inside parentheses, and bundled internal test deployment with external issue @mentions.",
   "origin_anchor": "2026-12-23 multi-window AGY App UX audit (3+ concurrent active sessions)",
@@ -207,6 +207,15 @@ Author: elvis
       "change": "Added <=14-char pure-Chinese business-noun-first title recommendation and Checkpoint HUD ([business #Issue | !MR] first-line anchor, standalone warning lines for shared env/external side effects, decoupled internal test vs external @mention tiers with numeric shortcuts) to templates/AGENTS.md, autoloop/SKILL.md, rules-reference.md, and handoff-new-window cold-start prompt header.",
       "predicted": "Resident GEMINI.md stays untouched within <=3,500 B ceiling, handoff cold-start prompts seed clean auto-titles on Turn 1, and all agy-harness + handoff-new-window contract/privacy checks pass.",
       "observed": "fixed: check_harness.py --repo-check PASS (GEMINI.md=3170/3500 B), check_privacy.py PASS (0 findings/31 files), agy-harness unittest 16/16 OK, handoff-new-window unittest 15/15 OK.",
+      "outcome": "fixed",
+      "ablation_ref": ""
+    },
+    {
+      "date": "2026-12-24",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Discovered Antigravity's built-in English auto-titler overwrites annotations.title while plain-text title hints never update the sidebar. Added single-source scripts/set_session_title.py (official ConversationService HTTP+JSON, strict loopback-only host check, --if-unmanaged manual-title protection via scratch state file, idempotent unchanged check), wired fail-open auto-sync into harness-guard.py --event stop (ignoring fenced code blocks and never falling back to env conversation ID), updated AGENTS.md and scripts/install.py, and added SessionTitleSyncTests to both suites.",
+      "predicted": "Live set_session_title.py --if-unmanaged replaces the current English sidebar title with Chinese and stays unchanged on rerun; local check_harness.py / test_harness_v2.py and agy-harness --repo-check / check_privacy.py / unittest all pass.",
+      "observed": "fixed (R2): R1 agy-readonly-review caught P1 (urllib default proxy/redirect risked leaking CSRF token) + 3 P2s; switched to ProxyHandler({}) + _NoRedirectHandler opener, returned exit 0 on --if-unmanaged missing_conversation_id, expanded URL/IPv6/proxy/redirect/Stop-env-isolation tests, and updated surface. Live current-session rename updated then unchanged (GetConversation verified), local check_harness.py PASS (GEMINI.md=3484/3500 B, SIM OK 13 entries, warnings=0), test_harness_v2.py 33/33 OK, agy-harness --repo-check PASS (GEMINI.md=3170/3500 B), check_privacy.py PASS (0 findings/32 files), agy-harness unittest 18/18 OK (2.197s).",
       "outcome": "fixed",
       "ablation_ref": ""
     }

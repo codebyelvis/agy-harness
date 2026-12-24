@@ -12,6 +12,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -664,6 +665,9 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
             self.assertIn("--event stop", stop_entries[0]["command"])
 
             # check_harness passes on freshly installed isolated home
+            installed_title_script = fake_home / ".gemini" / "harness" / "scripts" / "set_session_title.py"
+            self.assertTrue(installed_title_script.is_file())
+            self.assertTrue(os.access(installed_title_script, os.X_OK))
             errs, size = chk_mod.check_runtime_home(fake_home)
             self.assertEqual(errs, [], f"Unexpected runtime check errors: {errs}")
             self.assertLessEqual(size, chk_mod.GEMINI_MD_BYTE_LIMIT)
@@ -1223,6 +1227,319 @@ class SimLedgerAndAblationTests(unittest.TestCase):
             "Matches user-configured deny rule",
         ):
             self.assertIn(token, skill_text)
+
+
+class SessionTitleSyncTests(unittest.TestCase):
+    def _start_mock_server(self, initial_titles: dict[str, str], expected_token: str = "tok-test"):
+        import http.server
+        import threading
+
+        state = {
+            "titles": dict(initial_titles),
+            "update_count": 0,
+            "bad_token_count": 0,
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_POST(self):  # noqa: N802
+                if self.headers.get("x-antigravity-csrf-token", "") != expected_token:
+                    state["bad_token_count"] += 1
+                    self.send_response(403)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"bad token"}')
+                    return
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                cid = str(body.get("conversationId") or "")
+                if cid == "conv-redir":
+                    self.send_response(302)
+                    self.send_header("Location", "http://example.com/steal")
+                    self.end_headers()
+                    return
+                if self.path == "/product.v1.ConversationService/GetConversation":
+                    resp = {"id": cid, "annotations": {"title": state["titles"].get(cid, "")}}
+                elif self.path == "/product.v1.ConversationService/UpdateConversation":
+                    state["update_count"] += 1
+                    new_title = str((body.get("annotations") or {}).get("title") or "")
+                    state["titles"][cid] = new_title
+                    resp = {"id": cid, "annotations": {"title": new_title}}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, f"127.0.0.1:{server.server_address[1]}", state
+
+    def test_sync_session_title_lifecycle_and_safety(self):
+        mod = _load_script("agy_set_session_title", REPO_ROOT / "scripts" / "set_session_title.py")
+        server, addr, state = self._start_mock_server(
+            {
+                "conv-en": "Local Sync And Dual Repo Commit",
+                "conv-cjk": "用户手改中文标题",
+            }
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                sf = Path(tmp) / "title_state.json"
+
+                r1 = mod.sync_session_title(
+                    "📌 建议标题：规则收尾·标题自动同步（CLI 可附 `/rename`）",
+                    conversation_id="conv-en",
+                    ls_address=addr,
+                    csrf_token="tok-test",
+                    if_unmanaged=True,
+                    state_file=sf,
+                    source="unit",
+                )
+                self.assertEqual(r1["status"], "updated")
+                self.assertEqual(r1["title"], "规则收尾·标题自动同步")
+                self.assertEqual(state["update_count"], 1)
+
+                r2 = mod.sync_session_title(
+                    "规则收尾·标题自动同步",
+                    conversation_id="conv-en",
+                    ls_address=addr,
+                    csrf_token="tok-test",
+                    if_unmanaged=True,
+                    state_file=sf,
+                    source="unit",
+                )
+                self.assertEqual(r2["status"], "unchanged")
+                self.assertEqual(state["update_count"], 1)
+
+                r3 = mod.sync_session_title(
+                    "规则收尾·双仓提交",
+                    conversation_id="conv-en",
+                    ls_address=addr,
+                    csrf_token="tok-test",
+                    if_unmanaged=True,
+                    state_file=sf,
+                    source="unit",
+                )
+                self.assertEqual(r3["status"], "updated")
+                self.assertEqual(state["update_count"], 2)
+
+                state["titles"]["conv-en"] = "用户手动修改"
+                r4 = mod.sync_session_title(
+                    "不应覆盖",
+                    conversation_id="conv-en",
+                    ls_address=addr,
+                    csrf_token="tok-test",
+                    if_unmanaged=True,
+                    state_file=sf,
+                    source="unit",
+                )
+                self.assertEqual(r4["status"], "skipped_manual_title")
+                self.assertEqual(state["titles"]["conv-en"], "用户手动修改")
+                self.assertEqual(state["update_count"], 2)
+
+                r5 = mod.sync_session_title(
+                    "不应覆盖",
+                    conversation_id="conv-cjk",
+                    ls_address=addr,
+                    csrf_token="tok-test",
+                    if_unmanaged=True,
+                    state_file=Path(tmp) / "title_state_2.json",
+                    source="unit",
+                )
+                self.assertEqual(r5["status"], "skipped_existing_cjk_title")
+                self.assertEqual(state["update_count"], 2)
+
+                r6 = mod.sync_session_title(
+                    "外发拒绝测试",
+                    conversation_id="conv-en",
+                    ls_address="example.com:8080",
+                    csrf_token="tok-test",
+                    if_unmanaged=True,
+                    state_file=sf,
+                    source="unit",
+                )
+                self.assertFalse(r6["ok"])
+                self.assertEqual(r6["status"], "rejected_non_loopback")
+                self.assertEqual(state["bad_token_count"], 0)
+
+                for bad_addr in (
+                    "127.0.0.1:8080@example.com",
+                    "user@127.0.0.1:8080",
+                    "127.0.0.1:8080/x",
+                    "127.0.0.1:8080?a=1",
+                    "127.0.0.1:8080#f",
+                    "[::2]:8080",
+                ):
+                    self.assertIsNone(mod._parse_loopback_address(bad_addr), bad_addr)
+                self.assertEqual(mod._parse_loopback_address("[::1]:8080"), "[::1]:8080")
+
+                orig_proxy = {k: os.environ.get(k) for k in ("HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy")}
+                try:
+                    os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
+                    os.environ["http_proxy"] = "http://127.0.0.1:1"
+                    os.environ.pop("NO_PROXY", None)
+                    os.environ.pop("no_proxy", None)
+                    state["titles"]["conv-en"] = "English Reset"
+                    r8 = mod.sync_session_title(
+                        "代理旁路·验证",
+                        conversation_id="conv-en",
+                        ls_address=addr,
+                        csrf_token="tok-test",
+                        if_unmanaged=False,
+                        state_file=sf,
+                        source="unit",
+                    )
+                    self.assertTrue(r8["ok"])
+                    self.assertEqual(r8["status"], "updated")
+                    self.assertEqual(state["titles"]["conv-en"], "代理旁路·验证")
+
+                    r_redir = mod.sync_session_title(
+                        "跳转阻断·验证",
+                        conversation_id="conv-redir",
+                        ls_address=addr,
+                        csrf_token="tok-test",
+                        if_unmanaged=True,
+                        state_file=sf,
+                        source="unit",
+                    )
+                    self.assertFalse(r_redir["ok"])
+                    self.assertEqual(r_redir["status"], "rpc_error")
+                finally:
+                    for k, v in orig_proxy.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+
+                env_no_cid = os.environ.copy()
+                env_no_cid.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+                env_no_cid["ANTIGRAVITY_LS_ADDRESS"] = addr
+                env_no_cid["ANTIGRAVITY_CSRF_TOKEN"] = "tok-test"
+                script_path = REPO_ROOT / "scripts" / "set_session_title.py"
+                p_unm = subprocess.run(
+                    [sys.executable, str(script_path), "缺ID测试", "--if-unmanaged", "--json"],
+                    text=True, capture_output=True, env=env_no_cid, check=False,
+                )
+                self.assertEqual(p_unm.returncode, 0, p_unm.stdout + p_unm.stderr)
+                self.assertEqual(json.loads(p_unm.stdout)["status"], "missing_conversation_id")
+                p_frc = subprocess.run(
+                    [sys.executable, str(script_path), "缺ID测试", "--force", "--json"],
+                    text=True, capture_output=True, env=env_no_cid, check=False,
+                )
+                self.assertEqual(p_frc.returncode, 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_stop_hook_syncs_suggested_title_and_fails_open(self):
+        guard_script = REPO_ROOT / "hooks" / "harness-guard.py"
+        server, addr, state = self._start_mock_server({"conv-stop": "English Auto Title"})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tp = Path(tmp) / "transcript.jsonl"
+                art_dir = Path(tmp) / "artifacts"
+                content = (
+                    "说明示例：\n"
+                    "```\n"
+                    "📌 建议标题：代码块示例·应忽略\n"
+                    "```\n"
+                    "已完成检查，无需操作。\n\n"
+                    "📌 建议标题：行情页头·发测 #391"
+                )
+                tp.write_text(
+                    json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "check"}, ensure_ascii=False)
+                    + "\n"
+                    + json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": content}, ensure_ascii=False)
+                    + "\n",
+                    encoding="utf-8",
+                )
+                payload = {
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "continuationActive": False,
+                    "conversationId": "conv-stop",
+                    "artifactDirectoryPath": str(art_dir),
+                    "transcriptPath": str(tp),
+                }
+                env = os.environ.copy()
+                env["ANTIGRAVITY_LS_ADDRESS"] = addr
+                env["ANTIGRAVITY_CSRF_TOKEN"] = "tok-test"
+                env.pop("AGY_READONLY_REVIEW", None)
+                env.pop("HARNESS_GUARD_BYPASS", None)
+                p = subprocess.run(
+                    [sys.executable, str(guard_script), "--event", "stop"],
+                    input=json.dumps(payload, ensure_ascii=False),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=True,
+                )
+                self.assertEqual(json.loads(p.stdout), {})
+                self.assertEqual(state["titles"]["conv-stop"], "行情页头·发测 #391")
+                saved = json.loads((art_dir / "scratch" / ".session_title_state.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["source"], "stop_hook")
+
+                env_no_ls = os.environ.copy()
+                env_no_ls.pop("ANTIGRAVITY_LS_ADDRESS", None)
+                env_no_ls.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+                env_no_ls.pop("AGY_READONLY_REVIEW", None)
+                env_no_ls.pop("HARNESS_GUARD_BYPASS", None)
+                p2 = subprocess.run(
+                    [sys.executable, str(guard_script), "--event", "stop"],
+                    input=json.dumps(payload, ensure_ascii=False),
+                    text=True,
+                    capture_output=True,
+                    env=env_no_ls,
+                    check=True,
+                )
+                self.assertEqual(json.loads(p2.stdout), {})
+
+                before_updates = state["update_count"]
+                state["titles"]["conv-stop"] = "Untouched Title"
+                payload_no_cid = {k: v for k, v in payload.items() if k != "conversationId"}
+                p_no_cid = subprocess.run(
+                    [sys.executable, str(guard_script), "--event", "stop"],
+                    input=json.dumps(payload_no_cid, ensure_ascii=False),
+                    text=True,
+                    capture_output=True,
+                    env=dict(env, ANTIGRAVITY_CONVERSATION_ID="conv-stop"),
+                    check=True,
+                )
+                self.assertEqual(json.loads(p_no_cid.stdout), {})
+                self.assertEqual(state["update_count"], before_updates)
+                self.assertEqual(state["titles"]["conv-stop"], "Untouched Title")
+
+                tp_dc = Path(tmp) / "transcript_dc.jsonl"
+                tp_dc.write_text(
+                    json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "go"}, ensure_ascii=False)
+                    + "\n"
+                    + json.dumps(
+                        {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "请确认以下选项："},
+                        ensure_ascii=False,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                p3 = subprocess.run(
+                    [sys.executable, str(guard_script), "--event", "stop"],
+                    input=json.dumps(dict(payload, transcriptPath=str(tp_dc)), ensure_ascii=False),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=True,
+                )
+                self.assertEqual(json.loads(p3.stdout).get("decision"), "continue")
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
