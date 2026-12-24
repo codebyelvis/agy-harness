@@ -246,6 +246,8 @@ def parse_and_validate_args(
                 explicit_effort = val
             elif flag == "--model":
                 explicit_model = validate_model_env("--model", val)
+                if not explicit_model:
+                    fail(f"empty or invalid value for flag: {flag}")
             elif flag == "--output-format":
                 if val not in VALID_OUTPUT_FORMATS:
                     fail(f"invalid --output-format value: {val}")

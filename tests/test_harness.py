@@ -256,19 +256,57 @@ class HarnessGuardTests(unittest.TestCase):
                     (decoy_repo / "scripts" / "gov_runner.py").write_text("# decoy\n", encoding="utf-8")
                     decoy_ctl = decoy_repo / "scripts" / "autoloop_ctl.py"
                     decoy_ctl.write_text("# decoy\n", encoding="utf-8")
+                    default_approvals = root / ".local" / "state" / "governed-cli-autoloop" / "runtime" / "approvals"
+                    default_approvals.mkdir(parents=True, exist_ok=True)
+                    sym_to_approvals = root / "s_link"
+                    sym_to_approvals.symlink_to(default_approvals)
                     for bypass_cmd in (
                         f"python3 {decoy_ctl} approve-change {default_reg}",
                         f"python3 scripts/autoloop_ctl.py approve-change {default_reg}",
                         "cd && mv .local/state /tmp/state.bak",
                         "cd; rm -rf .local/state",
+                        'mv "$HOME/.local/state" /tmp/state.bak',
+                        'rm -rf "${HOME}/.local/state"',
+                        'cd "$HOME/.local" && mv state /tmp/state.bak',
+                        'env -C "$HOME/.local" mv state /tmp/state.bak',
+                        f"cd {default_approvals} && cd /tmp && cd - && rm -f *.json",
+                        f"cd {default_approvals} && pushd /tmp && popd && rm -f *.json",
+                        f"pushd {default_approvals} && pushd /tmp && popd && rm -f *.json",
+                        f"pushd {default_approvals} && pushd /tmp && pushd && rm -f *.json",
+                        f"pushd {default_approvals} && popd +1 && rm -f *.json",
+                        f"pushd {default_approvals} && popd -0 && rm -f *.json",
+                        f"rm -f {sym_to_approvals}/change-a.json",
+                        f"mv {sym_to_approvals}/change-a.json /tmp/bak",
+                        f"mv /tmp/fake.json {sym_to_approvals}/change-a.json",
+                        f"mv -t{sym_to_approvals} /tmp/fake.json",
+                        f"cp /tmp/fake.json {sym_to_approvals}/change-a.json",
+                        f"cp -t{sym_to_approvals} /tmp/fake.json",
+                        f"cp -v {default_reg} /tmp/copy.json | xargs rm -f",
+                        f"cp -v {sym_to_approvals}/change-a.json /tmp/copy.json | xargs rm -f",
                         f"mv -t/tmp/bak /tmp/dummy {root}/.local/state",
                         f"mv -vt/tmp/bak /tmp/dummy {root}/.local/state",
                     ):
                         self.assertEqual(
-                            self._eval("run_command", {"CommandLine": bypass_cmd}, cwd=str(app_dir) if "cd" in bypass_cmd else "")["decision"],
+                            self._eval("run_command", {"CommandLine": bypass_cmd}, cwd=str(app_dir) if ("cd" in bypass_cmd or "pushd" in bypass_cmd) else "")["decision"],
                             "deny",
                             f"Expected deny for bypass command: {bypass_cmd}",
                         )
+
+                    # Custom AUTOLOOP_STATE_ROOT under $HOME without 'governed-cli-autoloop' marker
+                    home_custom_state = root / "my-state"
+                    (home_custom_state / "approvals").mkdir(parents=True, exist_ok=True)
+                    os.environ["AUTOLOOP_STATE_ROOT"] = str(home_custom_state)
+                    for home_custom_cmd in (
+                        'rm -f "$HOME/my-state/approvals/change-a.json"',
+                        'echo "{}" > "$HOME/my-state/approvals/change-a.json"',
+                        'mv "$HOME/my-state" /tmp/my-state.bak',
+                    ):
+                        self.assertEqual(
+                            self._eval("run_command", {"CommandLine": home_custom_cmd}, cwd=str(app_dir))["decision"],
+                            "deny",
+                            f"Expected deny for $HOME custom state command: {home_custom_cmd}",
+                        )
+                    os.environ.pop("AUTOLOOP_STATE_ROOT", None)
                 finally:
                     if orig_home is None:
                         os.environ.pop("AGY_HARNESS_HOME", None)
@@ -804,6 +842,14 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
                         rr_mod.parse_and_validate_args(["--model", "/gemini-4-neon:high", "-p", "review diff"])
                 self.assertEqual(cm_s.exception.code, 2)
                 self.assertIn("invalid model value", err_slash.getvalue())
+
+                # Whitespace-only --model must fail closed at CLI entrypoint
+                err_ws = io.StringIO()
+                with contextlib.redirect_stderr(err_ws):
+                    with self.assertRaises(SystemExit) as cm_ws:
+                        rr_mod.parse_and_validate_args(["--model", "   ", "-p", "review diff"])
+                self.assertEqual(cm_ws.exception.code, 2)
+                self.assertIn("empty or invalid value", err_ws.getvalue())
 
                 orig_fb = os.environ.get("AGY_REVIEW_FALLBACK_MODEL")
                 try:

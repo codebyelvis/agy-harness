@@ -184,27 +184,31 @@ def _path_is_autoloop_ancestor(candidate: Path, state_real: Path, runtime_real: 
     )
 
 
+_HOME_ENV_RE = re.compile(r"\$\{HOME\}|\$HOME(?![A-Za-z0-9_])")
 _AUTOLOOP_STATE_ENV_RE = re.compile(r"\$\{AUTOLOOP_STATE_ROOT\}|\$AUTOLOOP_STATE_ROOT(?![A-Za-z0-9_])")
 
 
-def _expand_autoloop_env(raw: str, runtime_real: Path | None = None) -> str:
-    if "AUTOLOOP_STATE_ROOT" not in raw:
-        return raw
-    raw_env = (os.environ.get("AUTOLOOP_STATE_ROOT") or "").strip()
-    if not raw_env:
-        return raw
-    target = (
-        str(runtime_real)
-        if runtime_real is not None
-        else str(Path(os.path.realpath(str(_expand_path(raw_env, _resolve_home())))))
-    )
-    return _AUTOLOOP_STATE_ENV_RE.sub(lambda _m: target, raw)
+def _expand_known_shell_env(raw: str, home: Path | None = None, runtime_real: Path | None = None) -> str:
+    out = raw
+    h_ref = home if home is not None else _resolve_home()
+    if "AUTOLOOP_STATE_ROOT" in out:
+        raw_env = (os.environ.get("AUTOLOOP_STATE_ROOT") or "").strip()
+        if raw_env:
+            target = (
+                str(runtime_real)
+                if runtime_real is not None
+                else str(Path(os.path.realpath(str(_expand_path(raw_env, h_ref)))))
+            )
+            out = _AUTOLOOP_STATE_ENV_RE.sub(lambda _m: target, out)
+    if "HOME" in out:
+        out = _HOME_ENV_RE.sub(lambda _m: str(h_ref), out)
+    return out
 
 
 def _resolve_shell_path(
     raw: str, base_dir: Path | None, home: Path, runtime_real: Path | None = None
 ) -> Path | None:
-    cleaned = _expand_autoloop_env(raw.strip().strip("\"'"), runtime_real)
+    cleaned = _expand_known_shell_env(raw.strip().strip("\"'"), home, runtime_real)
     if not cleaned or cleaned.startswith("-"):
         return None
     probe = re.sub(r"/\*+$", "", cleaned)
@@ -227,11 +231,11 @@ def _token_targets_protected_autoloop(
 ) -> bool:
     if not tok:
         return False
-    expanded_tok = _expand_autoloop_env(tok, runtime_real)
+    home = _resolve_home()
+    expanded_tok = _expand_known_shell_env(tok, home, runtime_real)
     if any(m in expanded_tok for m in ("scope-locks", "approvals", "_derived_registry")):
         cleaned = expanded_tok.strip("\"'")
         probe = re.sub(r"/\*+$", "", cleaned)
-        home = _resolve_home()
         expanded = _expand_path(probe, home)
         if not expanded.is_absolute() and base_dir is not None:
             expanded = base_dir / expanded
@@ -268,7 +272,6 @@ def _token_targets_protected_autoloop(
         return False
     cleaned = expanded_tok.strip("\"'")
     probe = re.sub(r"/\*+$", "", cleaned)
-    home = _resolve_home()
     expanded = _expand_path(probe, home)
     if not expanded.is_absolute() and base_dir is not None:
         expanded = base_dir / expanded
@@ -699,10 +702,52 @@ def _extract_destructive_operands(exe_name: str, rest: list[str]) -> list[str]:
     return pos_args
 
 
+def _extract_mv_destinations(rest: list[str]) -> list[str]:
+    """Return destination operand(s) for `mv` (target-directory flags or final positional operand)."""
+    pos_args: list[str] = []
+    target_dirs: list[str] = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            pos_args.extend(rest[i + 1 :])
+            break
+        if a in ("-t", "--target-directory"):
+            if i + 1 < len(rest):
+                target_dirs.append(rest[i + 1])
+            i += 2
+            continue
+        if a.startswith("--target-directory="):
+            target_dirs.append(a.split("=", 1)[1])
+            i += 1
+            continue
+        if a.startswith("-") and not a.startswith("--") and "t" in a[1:]:
+            t_idx = a.find("t", 1)
+            attached = a[t_idx + 1 :]
+            if attached:
+                target_dirs.append(attached)
+                i += 1
+            else:
+                if i + 1 < len(rest):
+                    target_dirs.append(rest[i + 1])
+                i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        pos_args.append(a)
+        i += 1
+    if target_dirs:
+        return target_dirs
+    return [pos_args[-1]] if len(pos_args) >= 2 else []
+
+
 def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | None:
     home = _resolve_home()
     state_real, runtime_real, protected_dirs = _autoloop_protected_roots()
     cur_dir: Path | None = None
+    old_dir: Path | None = None
+    dir_stack: list[Path] = []
     cwd_in_protected = False
     if cwd and cwd.strip():
         cur_dir = Path(os.path.realpath(str(_expand_path(cwd, home))))
@@ -717,7 +762,7 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
         str(runtime_real),
         *(str(d) for d in protected_dirs),
     )
-    may_mutate_ancestor = bool(re.search(r"\b(?:rm|mv|rmdir)\b", cmd_text))
+    may_mutate_ancestor = bool(re.search(r"\b(?:rm|mv|rmdir|cp)\b", cmd_text))
     if not cwd_in_protected and not may_mutate_ancestor and not any(m and m in cmd_text for m in markers):
         return None
 
@@ -793,7 +838,7 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
         _, raw_exe, rest, chdir_targets = _unwrap_command(cmd_tokens)
         seg_dir = cur_dir
         for d in chdir_targets:
-            resolved_d = _resolve_shell_path(d, seg_dir, home)
+            resolved_d = _resolve_shell_path(d, seg_dir, home, runtime_real)
             if resolved_d is not None:
                 seg_dir = resolved_d
         seg_cd_tainted = (
@@ -812,29 +857,161 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
             continue
         exe_name = Path(raw_exe).name
 
-        if exe_name in ("cd", "pushd"):
+        if exe_name == "cd":
             prev_dir = cur_dir
             target_dir = next((a for a in rest if not a.startswith("-")), "")
             has_dash = "-" in rest
             if target_dir:
                 resolved_cd = _resolve_shell_path(target_dir, prev_dir, home, runtime_real)
-            elif not has_dash:
-                resolved_cd = home
+            elif has_dash:
+                resolved_cd = old_dir
             else:
-                resolved_cd = None
+                resolved_cd = home
             if resolved_cd is not None:
+                if prev_dir is not None:
+                    old_dir = prev_dir
                 cur_dir = resolved_cd
-            cd_tainted = bool(
-                (resolved_cd is not None and _path_hits_protected_autoloop(resolved_cd, state_real, runtime_real, protected_dirs))
-                or (target_dir and _token_targets_protected_autoloop(target_dir, state_real, runtime_real, protected_dirs, prev_dir))
-            )
+                cd_tainted = bool(
+                    _path_hits_protected_autoloop(resolved_cd, state_real, runtime_real, protected_dirs)
+                    or (target_dir and _token_targets_protected_autoloop(target_dir, state_real, runtime_real, protected_dirs, prev_dir))
+                )
+            else:
+                cd_tainted = bool(
+                    cd_tainted
+                    or (target_dir and _token_targets_protected_autoloop(target_dir, state_real, runtime_real, protected_dirs, prev_dir))
+                )
+            continue
+
+        if exe_name == "pushd":
+            prev_dir = cur_dir
+            suppress_cd = "-n" in rest
+            non_flag_args = [a for a in rest if a != "--" and a != "-n"]
+            rot_arg = next((a for a in non_flag_args if re.fullmatch(r"[+-]\d+", a)), "")
+            target_dir = next((a for a in non_flag_args if not a.startswith("-") and not re.fullmatch(r"\+\d+", a)), "")
+            if target_dir:
+                resolved_cd = _resolve_shell_path(target_dir, prev_dir, home, runtime_real)
+                if resolved_cd is not None and not suppress_cd:
+                    if prev_dir is not None:
+                        dir_stack.append(prev_dir)
+                        old_dir = prev_dir
+                    cur_dir = resolved_cd
+                    cd_tainted = bool(
+                        _path_hits_protected_autoloop(resolved_cd, state_real, runtime_real, protected_dirs)
+                        or _token_targets_protected_autoloop(target_dir, state_real, runtime_real, protected_dirs, prev_dir)
+                    )
+                else:
+                    if resolved_cd is not None and suppress_cd:
+                        dir_stack.append(resolved_cd)
+                    cd_tainted = bool(
+                        cd_tainted
+                        or _token_targets_protected_autoloop(target_dir, state_real, runtime_real, protected_dirs, prev_dir)
+                    )
+            elif rot_arg:
+                if not suppress_cd:
+                    cd_tainted = bool(
+                        cd_tainted
+                        or any(_path_hits_protected_autoloop(p, state_real, runtime_real, protected_dirs) for p in dir_stack)
+                    )
+            elif not suppress_cd and dir_stack:
+                top = dir_stack.pop()
+                if prev_dir is not None:
+                    dir_stack.append(prev_dir)
+                    old_dir = prev_dir
+                cur_dir = top
+                cd_tainted = _path_hits_protected_autoloop(top, state_real, runtime_real, protected_dirs)
+            continue
+
+        if exe_name == "popd":
+            suppress_cd = "-n" in rest
+            idx_arg = next((a for a in rest if re.fullmatch(r"[+-]\d+", a)), "")
+            if idx_arg and idx_arg != "+0":
+                if not suppress_cd:
+                    cd_tainted = bool(
+                        cd_tainted
+                        or any(_path_hits_protected_autoloop(p, state_real, runtime_real, protected_dirs) for p in dir_stack)
+                    )
+            elif dir_stack:
+                popped = dir_stack.pop()
+                if not suppress_cd:
+                    if cur_dir is not None:
+                        old_dir = cur_dir
+                    cur_dir = popped
+                    cd_tainted = _path_hits_protected_autoloop(popped, state_real, runtime_real, protected_dirs)
             continue
 
         if exe_name in AUTOLOOP_ANCESTOR_MUTATE_EXES:
             for operand in _extract_destructive_operands(exe_name, rest):
                 resolved_op = _resolve_shell_path(operand, seg_dir, home, runtime_real)
-                if resolved_op is not None and _path_is_autoloop_ancestor(resolved_op, state_real, runtime_real):
+                if resolved_op is not None and (
+                    _path_is_autoloop_ancestor(resolved_op, state_real, runtime_real)
+                    or _path_hits_protected_autoloop(resolved_op, state_real, runtime_real, protected_dirs)
+                ):
                     return _deny(deny_msg)
+            if exe_name == "mv":
+                for dest_op in _extract_mv_destinations(rest):
+                    resolved_dest = _resolve_shell_path(dest_op, seg_dir, home, runtime_real)
+                    if resolved_dest is not None and _path_hits_protected_autoloop(
+                        resolved_dest, state_real, runtime_real, protected_dirs
+                    ):
+                        return _deny(deny_msg)
+
+        if exe_name == "cp":
+            def _cp_dest_is_locked(dest: str) -> bool:
+                if _token_targets_protected_autoloop(dest, state_real, runtime_real, protected_dirs, seg_dir):
+                    return True
+                resolved_dest = _resolve_shell_path(dest, seg_dir, home, runtime_real)
+                if resolved_dest is not None and _path_hits_protected_autoloop(
+                    resolved_dest, state_real, runtime_real, protected_dirs
+                ):
+                    return True
+                return seg_cd_tainted and not _expand_path(_expand_known_shell_env(dest, home, runtime_real), home).is_absolute()
+
+            pos_args: list[str] = []
+            cp_has_target_dir = False
+            j = 0
+            while j < len(rest):
+                a = rest[j]
+                if a == "--":
+                    pos_args.extend(rest[j + 1 :])
+                    break
+                if a in ("-t", "--target-directory"):
+                    cp_has_target_dir = True
+                    if j + 1 >= len(rest) or _cp_dest_is_locked(rest[j + 1]):
+                        return _deny(deny_msg)
+                    j += 2
+                    continue
+                if a.startswith("--target-directory="):
+                    cp_has_target_dir = True
+                    dest_val = a.split("=", 1)[1]
+                    if not dest_val or _cp_dest_is_locked(dest_val):
+                        return _deny(deny_msg)
+                    j += 1
+                    continue
+                if a.startswith("-") and not a.startswith("--") and "t" in a[1:]:
+                    cp_has_target_dir = True
+                    t_idx = a.find("t", 1)
+                    attached = a[t_idx + 1 :]
+                    if attached:
+                        if _cp_dest_is_locked(attached):
+                            return _deny(deny_msg)
+                        j += 1
+                    else:
+                        if j + 1 >= len(rest) or _cp_dest_is_locked(rest[j + 1]):
+                            return _deny(deny_msg)
+                        j += 2
+                    continue
+                if not a.startswith("-"):
+                    pos_args.append(a)
+                j += 1
+            if not cp_has_target_dir and pos_args and _cp_dest_is_locked(pos_args[-1]):
+                return _deny(deny_msg)
+            if seg_touches or any(
+                (rp := _resolve_shell_path(p, seg_dir, home, runtime_real)) is not None
+                and _path_hits_protected_autoloop(rp, state_real, runtime_real, protected_dirs)
+                for p in pos_args
+            ):
+                pipe_tainted = True
+            continue
 
         if pipe_tainted and (exe_name in SCOPE_LOCKS_PIPE_SINKS or PYTHON_EXE_RE.match(exe_name)):
             return _deny(deny_msg)
@@ -855,48 +1032,6 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
             return _deny(deny_msg)
         if exe_name == "sed":
             if any(a == "-i" or a.startswith("-i") or a.startswith("--in-place") for a in rest):
-                return _deny(deny_msg)
-            continue
-        if exe_name == "cp":
-            def _cp_dest_is_locked(dest: str) -> bool:
-                if _token_targets_protected_autoloop(dest, state_real, runtime_real, protected_dirs, seg_dir):
-                    return True
-                return seg_cd_tainted and not _expand_path(_expand_autoloop_env(dest, runtime_real), home).is_absolute()
-
-            pos_args: list[str] = []
-            j = 0
-            while j < len(rest):
-                a = rest[j]
-                if a == "--":
-                    pos_args.extend(rest[j + 1 :])
-                    break
-                if a in ("-t", "--target-directory"):
-                    if j + 1 >= len(rest) or _cp_dest_is_locked(rest[j + 1]):
-                        return _deny(deny_msg)
-                    j += 2
-                    continue
-                if a.startswith("--target-directory="):
-                    dest_val = a.split("=", 1)[1]
-                    if not dest_val or _cp_dest_is_locked(dest_val):
-                        return _deny(deny_msg)
-                    j += 1
-                    continue
-                if a.startswith("-") and not a.startswith("--") and "t" in a[1:]:
-                    t_idx = a.find("t", 1)
-                    attached = a[t_idx + 1 :]
-                    if attached:
-                        if _cp_dest_is_locked(attached):
-                            return _deny(deny_msg)
-                        j += 1
-                    else:
-                        if j + 1 >= len(rest) or _cp_dest_is_locked(rest[j + 1]):
-                            return _deny(deny_msg)
-                        j += 2
-                    continue
-                if not a.startswith("-"):
-                    pos_args.append(a)
-                j += 1
-            if pos_args and _cp_dest_is_locked(pos_args[-1]):
                 return _deny(deny_msg)
             continue
         if exe_name in SCOPE_LOCKS_ALWAYS_MUTATE_EXES:
