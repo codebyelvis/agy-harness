@@ -117,6 +117,10 @@ python3 scripts/check_harness.py
 1. **`~/.gemini/harness/config/harness-policy.json`**：参考 [config/harness-policy.example.json](config/harness-policy.example.json) 配置受保护源码仓、知识库防跨写、强制构建工具参数或禁调命令。
 2. **`~/.gemini/harness/local/overlay.md`**：放置团队专属细则，在 `~/.gemini/GEMINI.md` 的按需场景表保留 1 行索引即可。
 
+### 桌面端长上下文与合规使用建议
+
+长上下文任务优先固定模型，减少规划与执行之间的模型切换；常驻 MCP 仅保留当前任务需要的服务。耗时较长的构建或回归可在独立终端执行，结束后按需提供结果与原始日志路径。仅使用官方客户端与受控配置，不提取 OAuth 凭据、不接入第三方转发网关、不使用空请求保活。
+
 如果你有意修改了 `readonly-reviewer.md`、`readonly-review-settings.json` 或 `readonly-review-guard.sh`，可运行以下命令刷新完整性钉扎并复检：
 
 ```bash
