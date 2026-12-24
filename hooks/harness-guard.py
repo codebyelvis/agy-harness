@@ -3,7 +3,7 @@
 
 Author: elvis
 Deterministic, low-latency checks for boundaries native permissions.deny does not cover:
-1. Built-in (PreToolUse): block direct write/shell tampering of autoloop `scope-locks/` files.
+1. Built-in (PreToolUse): block direct write/shell tampering of autoloop `scope-locks/` and `approvals/` (including `_derived_registry.json` and ancestor rename/delete).
 2. Built-in (PreToolUse): yield immediately when AGY_READONLY_REVIEW=1 (defer to readonly-review-guard.sh).
 3. Built-in (Stop, `--event stop`): mechanically intercept dangling-colon `NO_TOOL_CALL` replies once per turn (`continuationActive=False`); always emit `{}` on allow/bypass/error.
 4. Policy-driven (~/.gemini/harness/config/harness-policy.json or HARNESS_POLICY_PATH):
@@ -87,6 +87,17 @@ WRAPPER_PREFIXES = frozenset(WRAPPER_VAL_FLAGS)
 SAFE_PYTHON_FLAGS = frozenset({"-B", "-u", "-E", "-s", "-S", "-O", "-OO", "-I"})
 JSON_TOOL_BOOL_FLAGS = frozenset({"--sort-keys", "--no-ensure-ascii", "--json-lines", "--compact"})
 JSON_TOOL_VAL_FLAGS = frozenset({"--indent"})
+PROTECTED_AUTOLOOP_SUBDIRS = ("scope-locks", "approvals")
+AUTOLOOP_ANCESTOR_MUTATE_EXES = frozenset({"rm", "mv", "rmdir"})
+TRUSTED_AUTOLOOP_CTL_REL_PATHS = (
+    (".gemini", "harness", "autoloop", "autoloop_ctl.py"),
+    (".gemini", "config", "skills", "openspec-superpower-change", "scripts", "autoloop_ctl.py"),
+    (".gemini", "antigravity-cli", "skills", "openspec-superpower-change", "scripts", "autoloop_ctl.py"),
+    (".codex", "skills", "openspec-superpower-change", "scripts", "autoloop_ctl.py"),
+    (".pi", "agent", "skills", "openspec-superpower-change", "scripts", "autoloop_ctl.py"),
+    (".agents", "skills", "openspec-superpower-change", "scripts", "autoloop_ctl.py"),
+)
+UNTRUSTED_TEMP_PREFIXES = (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"), Path("/dev/shm"))
 
 
 def _allow() -> dict[str, str]:
@@ -129,44 +140,175 @@ def load_policy(policy_path: Path | None = None) -> dict[str, Any]:
         return {}
 
 
-def _autoloop_state_dirs() -> tuple[Path, Path]:
+def _autoloop_protected_roots() -> tuple[Path, Path, tuple[Path, ...]]:
     home = _resolve_home()
     raw_env = (os.environ.get("AUTOLOOP_STATE_ROOT") or "").strip()
     if raw_env:
         runtime_real = Path(os.path.realpath(str(_expand_path(raw_env, home))))
-        locks_real = Path(os.path.realpath(str(runtime_real / "scope-locks")))
-        return runtime_real, locks_real
-    state_real = Path(os.path.realpath(str(home / ".local" / "state" / "governed-cli-autoloop")))
-    locks_real = Path(os.path.realpath(str(state_real / "runtime" / "scope-locks")))
-    return state_real, locks_real
+        state_real = runtime_real.parent if runtime_real.name == "runtime" else runtime_real
+    else:
+        state_real = Path(os.path.realpath(str(home / ".local" / "state" / "governed-cli-autoloop")))
+        runtime_real = Path(os.path.realpath(str(state_real / "runtime")))
+    protected = tuple(Path(os.path.realpath(str(runtime_real / sub))) for sub in PROTECTED_AUTOLOOP_SUBDIRS)
+    return state_real, runtime_real, protected
+
+
+def _autoloop_state_dirs() -> tuple[Path, Path]:
+    state_real, _, protected = _autoloop_protected_roots()
+    return state_real, protected[0]
+
+
+def _path_hits_protected_autoloop(
+    candidate: Path,
+    state_real: Path,
+    runtime_real: Path,
+    protected_dirs: tuple[Path, ...],
+) -> bool:
+    for pdir in protected_dirs:
+        if candidate == pdir or pdir in candidate.parents:
+            return True
+        if state_real in candidate.parents and candidate in pdir.parents:
+            return True
+    return candidate in (state_real, runtime_real)
 
 
 def _path_hits_scope_locks(candidate: Path, state_real: Path, locks_real: Path) -> bool:
-    if candidate == locks_real or locks_real in candidate.parents:
-        return True
-    if candidate == state_real or (state_real in candidate.parents and candidate in locks_real.parents):
+    return _path_hits_protected_autoloop(candidate, state_real, locks_real.parent, (locks_real,))
+
+
+def _path_is_autoloop_ancestor(candidate: Path, state_real: Path, runtime_real: Path) -> bool:
+    return (
+        candidate in (state_real, runtime_real)
+        or candidate in state_real.parents
+        or candidate in runtime_real.parents
+    )
+
+
+_AUTOLOOP_STATE_ENV_RE = re.compile(r"\$\{AUTOLOOP_STATE_ROOT\}|\$AUTOLOOP_STATE_ROOT(?![A-Za-z0-9_])")
+
+
+def _expand_autoloop_env(raw: str, runtime_real: Path | None = None) -> str:
+    if "AUTOLOOP_STATE_ROOT" not in raw:
+        return raw
+    raw_env = (os.environ.get("AUTOLOOP_STATE_ROOT") or "").strip()
+    if not raw_env:
+        return raw
+    target = (
+        str(runtime_real)
+        if runtime_real is not None
+        else str(Path(os.path.realpath(str(_expand_path(raw_env, _resolve_home())))))
+    )
+    return _AUTOLOOP_STATE_ENV_RE.sub(lambda _m: target, raw)
+
+
+def _resolve_shell_path(
+    raw: str, base_dir: Path | None, home: Path, runtime_real: Path | None = None
+) -> Path | None:
+    cleaned = _expand_autoloop_env(raw.strip().strip("\"'"), runtime_real)
+    if not cleaned or cleaned.startswith("-"):
+        return None
+    probe = re.sub(r"/\*+$", "", cleaned)
+    if not probe or "$" in probe or any(ch in probe for ch in ("*", "?", "[")):
+        return None
+    expanded = _expand_path(probe, home)
+    if not expanded.is_absolute():
+        if base_dir is None:
+            return None
+        expanded = base_dir / expanded
+    return Path(os.path.realpath(str(expanded)))
+
+
+def _token_targets_protected_autoloop(
+    tok: str,
+    state_real: Path,
+    runtime_real: Path,
+    protected_dirs: tuple[Path, ...],
+    base_dir: Path | None = None,
+) -> bool:
+    if not tok:
+        return False
+    expanded_tok = _expand_autoloop_env(tok, runtime_real)
+    if any(m in expanded_tok for m in ("scope-locks", "approvals", "_derived_registry")):
+        cleaned = expanded_tok.strip("\"'")
+        probe = re.sub(r"/\*+$", "", cleaned)
+        home = _resolve_home()
+        expanded = _expand_path(probe, home)
+        if not expanded.is_absolute() and base_dir is not None:
+            expanded = base_dir / expanded
+        if expanded.is_absolute() and "$" not in probe:
+            p = Path(os.path.realpath(str(expanded)))
+            if _path_hits_protected_autoloop(p, state_real, runtime_real, protected_dirs):
+                return True
+            # Only treat generic "approvals" substring as protected if it lives in autoloop state or no abs context proves otherwise
+            if (
+                "scope-locks" not in expanded_tok
+                and "_derived_registry" not in expanded_tok
+                and "AUTOLOOP_STATE_ROOT" not in tok
+                and "governed-cli-autoloop" not in expanded_tok
+                and str(state_real) not in expanded_tok
+                and str(runtime_real) not in expanded_tok
+            ):
+                return False
+        if (
+            "scope-locks" in expanded_tok
+            or "_derived_registry" in expanded_tok
+            or "AUTOLOOP_STATE_ROOT" in tok
+            or "governed-cli-autoloop" in expanded_tok
+            or str(state_real) in expanded_tok
+            or str(runtime_real) in expanded_tok
+        ):
+            return True
+    has_strong_anchor = (
+        "AUTOLOOP_STATE_ROOT" in tok
+        or "governed-cli-autoloop" in expanded_tok
+        or str(state_real) in expanded_tok
+        or str(runtime_real) in expanded_tok
+    )
+    if not has_strong_anchor and state_real.name not in expanded_tok and runtime_real.name not in expanded_tok:
+        return False
+    cleaned = expanded_tok.strip("\"'")
+    probe = re.sub(r"/\*+$", "", cleaned)
+    home = _resolve_home()
+    expanded = _expand_path(probe, home)
+    if not expanded.is_absolute() and base_dir is not None:
+        expanded = base_dir / expanded
+    if expanded.is_absolute() and "$" not in probe:
+        p = Path(os.path.realpath(str(expanded)))
+        return _path_hits_protected_autoloop(p, state_real, runtime_real, protected_dirs)
+    if not has_strong_anchor:
+        return False
+    tail = probe.rstrip("/").rsplit("/", 1)[-1]
+    if tail in ("scope-locks", "approvals", "_derived_registry.json", "runtime", "governed-cli-autoloop", state_real.name, runtime_real.name, ".", ".."):
         return True
     return False
 
 
 def _token_targets_scope_locks(tok: str, state_real: Path, locks_real: Path) -> bool:
-    if not tok:
+    return _token_targets_protected_autoloop(tok, state_real, locks_real.parent, (locks_real,))
+
+
+def _is_trusted_autoloop_ctl(raw_script: str, home: Path, base_dir: Path | None = None) -> bool:
+    cleaned = (raw_script or "").strip().strip("\"'")
+    if not cleaned or cleaned.startswith("-"):
         return False
-    if "scope-locks" in tok:
-        return True
-    if "governed-cli-autoloop" not in tok and str(state_real) not in tok and state_real.name not in tok:
+    expanded = _expand_path(cleaned, home)
+    if not expanded.is_absolute():
+        if base_dir is None:
+            return False
+        expanded = base_dir / expanded
+    if expanded.name != "autoloop_ctl.py":
         return False
-    cleaned = tok.strip("\"'")
-    probe = re.sub(r"/\*+$", "", cleaned)
-    home = _resolve_home()
-    expanded = _expand_path(probe, home)
-    if expanded.is_absolute():
-        p = Path(os.path.realpath(str(expanded)))
-        if _path_hits_scope_locks(p, state_real, locks_real):
+    resolved = Path(os.path.realpath(str(expanded)))
+    if resolved.name != "autoloop_ctl.py":
+        return False
+    for tmp_root in UNTRUSTED_TEMP_PREFIXES:
+        tmp_real = Path(os.path.realpath(str(tmp_root)))
+        if resolved == tmp_real or tmp_real in resolved.parents:
+            return False
+    for rel_parts in TRUSTED_AUTOLOOP_CTL_REL_PATHS:
+        expected = Path(os.path.realpath(str(home.joinpath(*rel_parts))))
+        if resolved == expected or expanded == home.joinpath(*rel_parts):
             return True
-    tail = probe.rstrip("/").rsplit("/", 1)[-1]
-    if tail in ("scope-locks", "runtime", "governed-cli-autoloop", state_real.name, ".", ".."):
-        return True
     return False
 
 
@@ -387,12 +529,13 @@ def _parse_workbench_cfg(policy: dict[str, Any], home: Path) -> dict[str, Any] |
 
 
 def _check_single_write_path(resolved: Path, cwd: str, policy: dict[str, Any], home: Path) -> dict[str, str] | None:
-    _, locks_root = _autoloop_state_dirs()
-    if resolved == locks_root or locks_root in resolved.parents:
-        return _deny(
-            f"Blocked by harness-guard: direct modification of autoloop scope-lock ({resolved}) is prohibited; "
-            "request explicit user approval and run `autoloop_ctl.py update-scope --req <path> --confirm-reason <reason>`."
-        )
+    _, _, protected_dirs = _autoloop_protected_roots()
+    for pdir in protected_dirs:
+        if resolved == pdir or pdir in resolved.parents:
+            return _deny(
+                f"Blocked by harness-guard: direct modification of protected autoloop state ({resolved}) is prohibited; "
+                "use the governed `autoloop_ctl.py` workflow (`update-scope` / `record-approval`)."
+            )
 
     wb_cfg = _parse_workbench_cfg(policy, home)
     if wb_cfg and _is_workbench_distill_target(resolved, wb_cfg["wb_root_real"], wb_cfg["distill_prefixes"]):
@@ -506,8 +649,8 @@ def _is_safe_python_json_tool(rest: list[str]) -> bool:
     return len(pos_args) <= 1
 
 
-def _is_safe_python_scope_cmd(rest: list[str]) -> bool:
-    """Default-deny allowlist: only known safe flags + `autoloop_ctl.py` or read-only `-m json.tool <infile>`."""
+def _is_safe_python_scope_cmd(rest: list[str], home: Path | None = None, base_dir: Path | None = None) -> bool:
+    """Default-deny allowlist: only known safe flags + trusted `autoloop_ctl.py` or read-only `-m json.tool <infile>`."""
     idx = 0
     while idx < len(rest) and rest[idx] in SAFE_PYTHON_FLAGS:
         idx += 1
@@ -519,23 +662,68 @@ def _is_safe_python_scope_cmd(rest: list[str]) -> bool:
     first = rem[0]
     if first.startswith("-"):
         return False
-    return Path(first).name == "autoloop_ctl.py"
+    return _is_trusted_autoloop_ctl(first, home or _resolve_home(), base_dir)
+
+
+def _extract_destructive_operands(exe_name: str, rest: list[str]) -> list[str]:
+    """Return path operands whose deletion or relocation mutates the operand itself (sources for mv; targets for rm/rmdir)."""
+    pos_args: list[str] = []
+    has_target_dir_flag = False
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            pos_args.extend(rest[i + 1 :])
+            break
+        if exe_name == "mv" and a in ("-t", "--target-directory"):
+            has_target_dir_flag = True
+            i += 2
+            continue
+        if exe_name == "mv" and (a.startswith("--target-directory=") or (a.startswith("-t") and len(a) > 2)):
+            has_target_dir_flag = True
+            i += 1
+            continue
+        if exe_name == "mv" and a.startswith("-") and not a.startswith("--") and "t" in a[1:]:
+            has_target_dir_flag = True
+            i += 2 if a.endswith("t") else 1
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        pos_args.append(a)
+        i += 1
+    if exe_name == "mv":
+        if has_target_dir_flag:
+            return pos_args
+        return pos_args[:-1] if len(pos_args) >= 2 else pos_args
+    return pos_args
 
 
 def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | None:
     home = _resolve_home()
-    state_real, locks_real = _autoloop_state_dirs()
+    state_real, runtime_real, protected_dirs = _autoloop_protected_roots()
+    cur_dir: Path | None = None
     cwd_in_protected = False
     if cwd and cwd.strip():
-        cwd_real = Path(os.path.realpath(str(_expand_path(cwd, home))))
-        cwd_in_protected = _path_hits_scope_locks(cwd_real, state_real, locks_real)
-    markers = ("scope-locks", "governed-cli-autoloop", str(state_real), str(locks_real))
-    if not cwd_in_protected and not any(m and m in cmd_text for m in markers):
+        cur_dir = Path(os.path.realpath(str(_expand_path(cwd, home))))
+        cwd_in_protected = _path_hits_protected_autoloop(cur_dir, state_real, runtime_real, protected_dirs)
+    markers = (
+        "scope-locks",
+        "approvals",
+        "_derived_registry",
+        "AUTOLOOP_STATE_ROOT",
+        "governed-cli-autoloop",
+        str(state_real),
+        str(runtime_real),
+        *(str(d) for d in protected_dirs),
+    )
+    may_mutate_ancestor = bool(re.search(r"\b(?:rm|mv|rmdir)\b", cmd_text))
+    if not cwd_in_protected and not may_mutate_ancestor and not any(m and m in cmd_text for m in markers):
         return None
 
     deny_msg = (
-        "Blocked by harness-guard: direct shell tampering or deletion of `scope-locks/` is prohibited; "
-        "use `autoloop_ctl.py update-scope --req <path> --confirm-reason <reason>`."
+        "Blocked by harness-guard: direct shell tampering, relocation, or deletion of protected autoloop state "
+        "(`scope-locks/` or `approvals/`) is prohibited; use the governed `autoloop_ctl.py` workflow."
     )
 
     lexer = shlex.shlex(cmd_text, posix=True, punctuation_chars=";|&()\n<>")
@@ -545,7 +733,9 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
     try:
         tokens = list(lexer)
     except ValueError:
-        return _deny(deny_msg)
+        if cwd_in_protected or any(m and m in cmd_text for m in markers):
+            return _deny(deny_msg)
+        return None
 
     segments: list[tuple[str, list[str]]] = []
     cur: list[str] = []
@@ -571,14 +761,16 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
         i = 0
         while i < len(seg):
             tok = seg[i]
-            if "`" in tok and (cd_tainted or _token_targets_scope_locks(tok, state_real, locks_real)):
+            if "`" in tok and (
+                cd_tainted or _token_targets_protected_autoloop(tok, state_real, runtime_real, protected_dirs, cur_dir)
+            ):
                 return _deny(deny_msg)
             if tok in REDIRECT_OPS:
                 if i + 1 < len(seg):
                     nxt = seg[i + 1]
-                    if (cd_tainted and not _expand_path(nxt, home).is_absolute()) or _token_targets_scope_locks(
-                        nxt, state_real, locks_real
-                    ):
+                    if (
+                        cd_tainted and not _expand_path(nxt, home).is_absolute()
+                    ) or _token_targets_protected_autoloop(nxt, state_real, runtime_real, protected_dirs, cur_dir):
                         return _deny(deny_msg)
                     i += 2
                     continue
@@ -587,9 +779,9 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
             if tok.endswith((">", ">>")) and tok[:-1].isdigit():
                 if i + 1 < len(seg):
                     nxt = seg[i + 1]
-                    if (cd_tainted and not _expand_path(nxt, home).is_absolute()) or _token_targets_scope_locks(
-                        nxt, state_real, locks_real
-                    ):
+                    if (
+                        cd_tainted and not _expand_path(nxt, home).is_absolute()
+                    ) or _token_targets_protected_autoloop(nxt, state_real, runtime_real, protected_dirs, cur_dir):
                         return _deny(deny_msg)
                     i += 2
                     continue
@@ -599,12 +791,19 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
             i += 1
 
         _, raw_exe, rest, chdir_targets = _unwrap_command(cmd_tokens)
-        seg_cd_tainted = cd_tainted or any(
-            _token_targets_scope_locks(d, state_real, locks_real) for d in chdir_targets
+        seg_dir = cur_dir
+        for d in chdir_targets:
+            resolved_d = _resolve_shell_path(d, seg_dir, home)
+            if resolved_d is not None:
+                seg_dir = resolved_d
+        seg_cd_tainted = (
+            cd_tainted
+            or (seg_dir is not None and _path_hits_protected_autoloop(seg_dir, state_real, runtime_real, protected_dirs))
+            or any(_token_targets_protected_autoloop(d, state_real, runtime_real, protected_dirs, cur_dir) for d in chdir_targets)
         )
         all_seg_tokens = [*seg, *([raw_exe] if raw_exe else []), *rest]
         seg_touches = seg_cd_tainted or any(
-            _token_targets_scope_locks(t, state_real, locks_real) for t in all_seg_tokens
+            _token_targets_protected_autoloop(t, state_real, runtime_real, protected_dirs, seg_dir) for t in all_seg_tokens
         )
 
         if not raw_exe:
@@ -614,9 +813,28 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
         exe_name = Path(raw_exe).name
 
         if exe_name in ("cd", "pushd"):
+            prev_dir = cur_dir
             target_dir = next((a for a in rest if not a.startswith("-")), "")
-            cd_tainted = bool(target_dir and _token_targets_scope_locks(target_dir, state_real, locks_real))
+            has_dash = "-" in rest
+            if target_dir:
+                resolved_cd = _resolve_shell_path(target_dir, prev_dir, home, runtime_real)
+            elif not has_dash:
+                resolved_cd = home
+            else:
+                resolved_cd = None
+            if resolved_cd is not None:
+                cur_dir = resolved_cd
+            cd_tainted = bool(
+                (resolved_cd is not None and _path_hits_protected_autoloop(resolved_cd, state_real, runtime_real, protected_dirs))
+                or (target_dir and _token_targets_protected_autoloop(target_dir, state_real, runtime_real, protected_dirs, prev_dir))
+            )
             continue
+
+        if exe_name in AUTOLOOP_ANCESTOR_MUTATE_EXES:
+            for operand in _extract_destructive_operands(exe_name, rest):
+                resolved_op = _resolve_shell_path(operand, seg_dir, home, runtime_real)
+                if resolved_op is not None and _path_is_autoloop_ancestor(resolved_op, state_real, runtime_real):
+                    return _deny(deny_msg)
 
         if pipe_tainted and (exe_name in SCOPE_LOCKS_PIPE_SINKS or PYTHON_EXE_RE.match(exe_name)):
             return _deny(deny_msg)
@@ -628,9 +846,11 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
             return _deny(deny_msg)
 
         if exe_name == "autoloop_ctl.py":
-            continue
+            if _is_trusted_autoloop_ctl(raw_exe, home, seg_dir):
+                continue
+            return _deny(deny_msg)
         if PYTHON_EXE_RE.match(exe_name):
-            if _is_safe_python_scope_cmd(rest):
+            if _is_safe_python_scope_cmd(rest, home, seg_dir):
                 continue
             return _deny(deny_msg)
         if exe_name == "sed":
@@ -639,23 +859,39 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
             continue
         if exe_name == "cp":
             def _cp_dest_is_locked(dest: str) -> bool:
-                if _token_targets_scope_locks(dest, state_real, locks_real):
+                if _token_targets_protected_autoloop(dest, state_real, runtime_real, protected_dirs, seg_dir):
                     return True
-                return seg_cd_tainted and not _expand_path(dest, home).is_absolute()
+                return seg_cd_tainted and not _expand_path(_expand_autoloop_env(dest, runtime_real), home).is_absolute()
 
             pos_args: list[str] = []
             j = 0
             while j < len(rest):
                 a = rest[j]
+                if a == "--":
+                    pos_args.extend(rest[j + 1 :])
+                    break
                 if a in ("-t", "--target-directory"):
-                    if j + 1 < len(rest) and _cp_dest_is_locked(rest[j + 1]):
+                    if j + 1 >= len(rest) or _cp_dest_is_locked(rest[j + 1]):
                         return _deny(deny_msg)
                     j += 2
                     continue
                 if a.startswith("--target-directory="):
-                    if _cp_dest_is_locked(a.split("=", 1)[1]):
+                    dest_val = a.split("=", 1)[1]
+                    if not dest_val or _cp_dest_is_locked(dest_val):
                         return _deny(deny_msg)
                     j += 1
+                    continue
+                if a.startswith("-") and not a.startswith("--") and "t" in a[1:]:
+                    t_idx = a.find("t", 1)
+                    attached = a[t_idx + 1 :]
+                    if attached:
+                        if _cp_dest_is_locked(attached):
+                            return _deny(deny_msg)
+                        j += 1
+                    else:
+                        if j + 1 >= len(rest) or _cp_dest_is_locked(rest[j + 1]):
+                            return _deny(deny_msg)
+                        j += 2
                     continue
                 if not a.startswith("-"):
                     pos_args.append(a)

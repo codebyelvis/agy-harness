@@ -144,6 +144,142 @@ class HarnessGuardTests(unittest.TestCase):
                 else:
                     os.environ["AUTOLOOP_STATE_ROOT"] = orig_state
 
+    def test_blocks_approvals_registry_ancestor_mutation_and_untrusted_controller_spoofing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "custom-parent"
+            state_dir = parent / "governed-cli-autoloop"
+            runtime_dir = state_dir / "runtime"
+            approvals_dir = runtime_dir / "approvals"
+            approval_file = approvals_dir / "change-a.json"
+            registry_file = approvals_dir / "_derived_registry.json"
+            lock_file = runtime_dir / "scope-locks" / "abc123.json"
+            approvals_dir.mkdir(parents=True)
+            (runtime_dir / "scope-locks").mkdir(parents=True)
+            orig_state = os.environ.get("AUTOLOOP_STATE_ROOT")
+            try:
+                os.environ["AUTOLOOP_STATE_ROOT"] = str(runtime_dir)
+
+                # Direct writes & parameter smuggling to approvals/ and _derived_registry.json
+                for target in (approval_file, registry_file):
+                    self.assertEqual(self._eval("write_file", {"Path": str(target)})["decision"], "deny")
+                    self.assertEqual(self._eval("edit_file", {"Path": str(target)})["decision"], "deny")
+                    self.assertEqual(
+                        self._eval("write_to_file", {"Path": "/tmp/safe.txt", "TargetFile": str(target)})["decision"],
+                        "deny",
+                    )
+
+                deny_cmds = [
+                    f"rm -f {approval_file}",
+                    f"rm -f {registry_file}",
+                    f"rm -rf {approvals_dir}",
+                    f"mv {approvals_dir} {root}/approvals.bak",
+                    f"echo '{{}}' > {registry_file}",
+                    f"cp /tmp/fake.json {approval_file}",
+                    f"sed -i '' 's/a/b/' {approval_file}",
+                    f"cd {approvals_dir} && rm -f *.json",
+                    f"env -S 'rm -rf {approvals_dir}'",
+                    f"python3 -c 'import pathlib; pathlib.Path(\"{registry_file}\").write_text(\"{{}}\")'",
+                    # Ancestor rename/delete under custom AUTOLOOP_STATE_ROOT
+                    f"mv {state_dir} {root}/renamed-state",
+                    f"mv {parent} {root}/renamed-parent",
+                    f"rm -rf {parent}",
+                    f"cd {root} && mv custom-parent renamed-parent",
+                    # Untrusted controller basename spoofing
+                    f"python3 /tmp/autoloop_ctl.py update-scope {lock_file}",
+                    f"/tmp/autoloop_ctl.py record-approval {approval_file}",
+                    f"python3 {root}/autoloop_ctl.py record-approval {registry_file}",
+                    # Unexpanded $AUTOLOOP_STATE_ROOT env refs with non-empty cwd
+                    'rm -f "$AUTOLOOP_STATE_ROOT/approvals/_derived_registry.json"',
+                    'echo "{}" > "${AUTOLOOP_STATE_ROOT}/approvals/change-a.json"',
+                    'rm -rf "$AUTOLOOP_STATE_ROOT"',
+                    'mv "$AUTOLOOP_STATE_ROOT" /tmp/bak',
+                    # GNU cp attached/combined -t short flags
+                    f"cp -t{approvals_dir} /tmp/fake.json",
+                    f"cp -vt{approvals_dir} /tmp/fake.json",
+                    f"cp -ft {approvals_dir} /tmp/fake.json",
+                ]
+                for cmd in deny_cmds:
+                    res = self._eval("run_command", {"CommandLine": cmd}, cwd="/tmp")
+                    self.assertEqual(res["decision"], "deny", f"Expected deny for: {cmd}")
+
+                allow_cmds = [
+                    f"cat {registry_file}",
+                    f"python3 -m json.tool {approval_file}",
+                    f"mv {root}/unrelated.txt {parent}",
+                    f"rm -f {root}/unrelated.txt",
+                    "python3 ~/.gemini/harness/autoloop/autoloop_ctl.py record-approval --change-id demo",
+                ]
+                for cmd in allow_cmds:
+                    res = self._eval("run_command", {"CommandLine": cmd})
+                    self.assertEqual(res["decision"], "allow", f"Expected allow for: {cmd}")
+
+                # Default $HOME path without AUTOLOOP_STATE_ROOT also protects approvals/
+                os.environ.pop("AUTOLOOP_STATE_ROOT", None)
+                orig_home = os.environ.get("AGY_HARNESS_HOME")
+                os.environ["AGY_HARNESS_HOME"] = str(root)
+                try:
+                    default_reg = root / ".local" / "state" / "governed-cli-autoloop" / "runtime" / "approvals" / "_derived_registry.json"
+                    self.assertEqual(self._eval("write_file", {"Path": str(default_reg)})["decision"], "deny")
+                    self.assertEqual(
+                        self._eval("run_command", {"CommandLine": f"rm -f {default_reg}"})["decision"],
+                        "deny",
+                    )
+                    self.assertEqual(
+                        self._eval("run_command", {"CommandLine": f"mv {root}/.local/state {root}/.local/state.bak"})["decision"],
+                        "deny",
+                    )
+                    # Unrelated repo path containing "approvals" or "runtime" must remain allowed
+                    app_dir = root / "my-app"
+                    (app_dir / "runtime").mkdir(parents=True, exist_ok=True)
+                    self.assertEqual(
+                        self._eval("write_file", {"Path": str(app_dir / "src" / "approvals" / "index.ts")})["decision"],
+                        "allow",
+                    )
+                    for safe_cmd in (
+                        f"rm -f {app_dir}/src/approvals/tmp.ts",
+                        f"rm -rf {app_dir}/runtime",
+                        "rm -rf ./runtime",
+                        "mv ./runtime ./runtime.bak",
+                        "rmdir build/runtime",
+                    ):
+                        self.assertEqual(
+                            self._eval("run_command", {"CommandLine": safe_cmd}, cwd=str(app_dir))["decision"],
+                            "allow",
+                            f"Expected allow for unrelated repo command: {safe_cmd}",
+                        )
+
+                    # Decoy repo structure outside trusted home paths must NOT spoof autoloop_ctl.py
+                    decoy_repo = root / "decoy-repo"
+                    (decoy_repo / "scripts").mkdir(parents=True, exist_ok=True)
+                    (decoy_repo / "SKILL.md").write_text("# decoy\n", encoding="utf-8")
+                    (decoy_repo / "scripts" / "gov_runner.py").write_text("# decoy\n", encoding="utf-8")
+                    decoy_ctl = decoy_repo / "scripts" / "autoloop_ctl.py"
+                    decoy_ctl.write_text("# decoy\n", encoding="utf-8")
+                    for bypass_cmd in (
+                        f"python3 {decoy_ctl} approve-change {default_reg}",
+                        f"python3 scripts/autoloop_ctl.py approve-change {default_reg}",
+                        "cd && mv .local/state /tmp/state.bak",
+                        "cd; rm -rf .local/state",
+                        f"mv -t/tmp/bak /tmp/dummy {root}/.local/state",
+                        f"mv -vt/tmp/bak /tmp/dummy {root}/.local/state",
+                    ):
+                        self.assertEqual(
+                            self._eval("run_command", {"CommandLine": bypass_cmd}, cwd=str(app_dir) if "cd" in bypass_cmd else "")["decision"],
+                            "deny",
+                            f"Expected deny for bypass command: {bypass_cmd}",
+                        )
+                finally:
+                    if orig_home is None:
+                        os.environ.pop("AGY_HARNESS_HOME", None)
+                    else:
+                        os.environ["AGY_HARNESS_HOME"] = orig_home
+            finally:
+                if orig_state is None:
+                    os.environ.pop("AUTOLOOP_STATE_ROOT", None)
+                else:
+                    os.environ["AUTOLOOP_STATE_ROOT"] = orig_state
+
     def test_policy_driven_repo_workbench_build_and_blocked_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -629,6 +765,89 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit):
                         rr_mod.check_no_workspace_shadowing([ws])
+
+                # Foreign-provider specs in shared models.json degrade safely for AGY manual runs
+                cfg_p.write_text(
+                    json.dumps(
+                        {
+                            "fast": "antigravity/gemini-4-neon:high",
+                            "fast_escalated": "antigravity/gemini-4-neon:xhigh",
+                            "pre_mr": "antigravity/gemini-4-neon:xhigh",
+                            "pre_mr_reviewer_a": "antigravity/gemini-4-neon:xhigh",
+                            "pre_mr_reviewer_b": "openai-codex/gpt-6.3:high",
+                            "fallback": "openai-codex/gpt-6.3:high",
+                            "manual_default": "openai-codex/gpt-6.3:medium",
+                            "manual_override_effort": False,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                self.assertEqual(chk_mod.check_models_config(cfg_p), [])
+                _, _, m_degraded, is_def_deg = rr_mod.parse_and_validate_args(["-p", "review diff"])
+                self.assertEqual(m_degraded, rr_mod.DEFAULT_PRIMARY_MODEL)
+                self.assertTrue(is_def_deg)
+                self.assertEqual(rr_mod.resolve_fallback_model(), rr_mod.DEFAULT_FALLBACK_MODEL)
+
+                # Explicit --model and AGY_REVIEW_*_MODEL fail closed on foreign providers
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        rr_mod.parse_and_validate_args(["--model", "openai-codex/gpt-6.3:high", "-p", "review diff"])
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("non-antigravity provider", err_buf.getvalue())
+
+                # Leading-slash empty provider must be rejected consistently with check_harness.py
+                self.assertEqual(rr_mod.normalize_model_spec("/gemini-4-neon:high"), "")
+                err_slash = io.StringIO()
+                with contextlib.redirect_stderr(err_slash):
+                    with self.assertRaises(SystemExit) as cm_s:
+                        rr_mod.parse_and_validate_args(["--model", "/gemini-4-neon:high", "-p", "review diff"])
+                self.assertEqual(cm_s.exception.code, 2)
+                self.assertIn("invalid model value", err_slash.getvalue())
+
+                orig_fb = os.environ.get("AGY_REVIEW_FALLBACK_MODEL")
+                try:
+                    os.environ["AGY_REVIEW_PRIMARY_MODEL"] = "openai-codex/gpt-6.3:high"
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit):
+                            rr_mod.parse_and_validate_args(["-p", "review diff"])
+                    os.environ["AGY_REVIEW_PRIMARY_MODEL"] = "antigravity/gemini-4-neon:high"
+                    _, _, m_env_ok, is_def_env = rr_mod.parse_and_validate_args(["-p", "review diff"])
+                    self.assertEqual(m_env_ok, "gemini-4-neon-high")
+                    self.assertFalse(is_def_env)
+                    os.environ.pop("AGY_REVIEW_PRIMARY_MODEL", None)
+
+                    os.environ["AGY_REVIEW_FALLBACK_MODEL"] = "openai-codex/gpt-6.3:high"
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit):
+                            rr_mod.resolve_fallback_model()
+                    os.environ["AGY_REVIEW_FALLBACK_MODEL"] = "antigravity/gemini-4-carbon:medium"
+                    self.assertEqual(rr_mod.resolve_fallback_model(), "gemini-4-carbon-medium")
+                finally:
+                    os.environ.pop("AGY_REVIEW_PRIMARY_MODEL", None)
+                    if orig_fb is None:
+                        os.environ.pop("AGY_REVIEW_FALLBACK_MODEL", None)
+                    else:
+                        os.environ["AGY_REVIEW_FALLBACK_MODEL"] = orig_fb
+
+                # check_models_config catches malformed pre_mr_reviewer_a / pre_mr_reviewer_b specs
+                bad_cfg = Path(tmp) / "bad_models.json"
+                bad_cfg.write_text(
+                    json.dumps(
+                        {
+                            "fast": "antigravity/gemini-4-neon:high",
+                            "fast_escalated": "antigravity/gemini-4-neon:xhigh",
+                            "pre_mr": "antigravity/gemini-4-neon:xhigh",
+                            "fallback": "antigravity/gemini-4-neon:xhigh",
+                            "pre_mr_reviewer_a": "openai-codex/",
+                            "pre_mr_reviewer_b": "antigravity/gemini-4-neon:",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bad_errs = chk_mod.check_models_config(bad_cfg)
+                self.assertTrue(any("pre_mr_reviewer_a" in e for e in bad_errs), bad_errs)
+                self.assertTrue(any("pre_mr_reviewer_b" in e for e in bad_errs), bad_errs)
         finally:
             if orig_cfg is None:
                 os.environ.pop("HARNESS_MODELS_CONFIG", None)

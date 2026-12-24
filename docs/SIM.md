@@ -222,3 +222,29 @@ Author: elvis
   ]
 }
 ```
+
+### sim-l0-approvals-and-foreign-provider-isolation: L0 `approvals/` 保护、祖先目录篡改拦截与非 AGY Provider 显式拒收
+
+```json
+{
+  "schema": "agy-sim/v1",
+  "id": "sim-l0-approvals-and-foreign-provider-isolation",
+  "surface": "bin/agy-readonly-review#normalize_model_spec + hooks/harness-guard.py#_autoloop_protected_roots + scripts/check_harness.py#check_models_config",
+  "status": "active",
+  "root_cause": "Three mechanical gaps surfaced during cross-runtime review hardening: (1) agy-readonly-review blindly stripped any `<provider>/` prefix in normalize_model_spec and bypassed normalization on AGY_REVIEW_* env vars, risking sending foreign-provider model IDs to agy; (2) harness-guard.py only protected autoloop scope-locks/ without covering runtime/approvals/, _derived_registry.json, ancestor mv/rm, or untrusted basename-spoofed autoloop_ctl.py; (3) check_harness.py omitted optional pre_mr_reviewer_a and pre_mr_reviewer_b keys in models.json validation.",
+  "origin_anchor": "2026-12-24 cross-runtime review hardening & Codex adversarial audit (Slice 3)",
+  "retirement_basis": "",
+  "reopen_condition": "",
+  "attempts": [
+    {
+      "date": "2026-12-24",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Restricted agy-readonly-review normalize_model_spec to AGY-only specs (degrading foreign shared models.json fallback/manual_default safely while failing closed on explicit --model and AGY_REVIEW_*_MODEL foreign providers), generalized harness-guard.py to protect scope-locks/ + approvals/ + _derived_registry.json + ancestor mv/rm + trusted autoloop_ctl.py path origin, added pre_mr_reviewer_a/b and structured spec validation in check_harness.py, and preserved 0-byte delta in templates/GEMINI.md.",
+      "predicted": "check_harness.py --repo-check (GEMINI.md=3170/3500 B), check_privacy.py, and all unittest cases including new negative/positive tests for approvals/, ancestor mutations, spoofed controller paths, and foreign providers pass.",
+      "observed": "fixed: check_harness.py --repo-check PASS (GEMINI.md=3170/3500 B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK), check_privacy.py PASS (0 findings across 32 files), unittest 19/19 OK (2.028s); live ~/.gemini runtime files untouched pending explicit sync approval.",
+      "outcome": "fixed",
+      "ablation_ref": ""
+    }
+  ]
+}
+```

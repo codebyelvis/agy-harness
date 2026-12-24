@@ -93,6 +93,16 @@ def _is_valid_model_spec(val: object) -> bool:
     s = val.strip()
     if not s or s.startswith("-") or "\x00" in s or any(ch.isspace() or ord(ch) < 32 for ch in s):
         return False
+    if "/" in s:
+        provider, rest = s.split("/", 1)
+        if not provider or not rest or rest.startswith("-") or "/" in rest:
+            return False
+    else:
+        rest = s
+    if ":" in rest:
+        model, effort = rest.rsplit(":", 1)
+        if not model or not effort or ":" in model:
+            return False
     return True
 
 
@@ -170,7 +180,13 @@ def check_models_config(models_json: Path) -> list[str]:
         val = cfg.get(key)
         if not _is_valid_model_spec(val):
             errs.append(f"{models_json}: missing or invalid model spec for {key!r}: {val!r}")
-    for opt_key in ("manual_default", "pre_mr_reviewer", "pre_mr_arbiter"):
+    for opt_key in (
+        "manual_default",
+        "pre_mr_reviewer",
+        "pre_mr_reviewer_a",
+        "pre_mr_reviewer_b",
+        "pre_mr_arbiter",
+    ):
         if opt_key in cfg and not _is_valid_model_spec(cfg.get(opt_key)):
             errs.append(f"{models_json}: invalid model spec for {opt_key!r}: {cfg.get(opt_key)!r}")
     if "manual_override_effort" in cfg and not isinstance(cfg.get("manual_override_effort"), bool):

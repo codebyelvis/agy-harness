@@ -134,28 +134,47 @@ def check_global_integrity(home: pathlib.Path | None = None) -> None:
         fail("readonly-review-guard PreToolUse wildcard handler is missing or altered in hooks.json")
 
 
-def validate_model_env(name: str, raw: str) -> str:
-    val = raw.strip()
-    if not val:
-        return ""
-    if "\x00" in val or val.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in val):
-        fail(f"invalid model value in {name}: {val!r}")
-    return val
+def _split_provider_and_model(spec: str) -> tuple[str, str]:
+    if "/" in spec:
+        provider, rest = spec.split("/", 1)
+        return provider.strip().lower(), rest.strip()
+    return "", spec.strip()
 
 
 def normalize_model_spec(raw: str) -> str:
+    """Normalize an AGY-compatible model spec; return '' for malformed or non-antigravity providers."""
     spec = (raw or "").strip()
     if not spec:
         return ""
-    if "\x00" in spec or spec.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in spec):
+    if "\x00" in spec or spec.startswith(("-", "/")) or any(ch.isspace() or ord(ch) < 32 for ch in spec):
         return ""
-    _, rest = spec.split("/", 1) if "/" in spec else ("", spec)
+    provider, rest = _split_provider_and_model(spec)
+    if provider and provider != "antigravity":
+        return ""
+    if not rest or rest.startswith("-") or "/" in rest:
+        return ""
     if ":" in rest:
         model, thinking = rest.rsplit(":", 1)
-        if not model or not thinking:
+        thinking_low = thinking.lower()
+        if not model or not thinking_low or ":" in model or thinking_low not in VALID_EFFORTS:
             return ""
-        rest = f"{model}-{thinking}"
+        rest = f"{model}-{thinking_low}"
     return rest
+
+
+def validate_model_env(name: str, raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if "\x00" in val or val.startswith(("-", "/")) or any(ch.isspace() or ord(ch) < 32 for ch in val):
+        fail(f"invalid model value in {name}: {val!r}")
+    provider, _ = _split_provider_and_model(val)
+    if provider and provider != "antigravity":
+        fail(f"non-antigravity provider {provider!r} in {name} is not supported by agy-readonly-review: {val!r}")
+    normalized = normalize_model_spec(val)
+    if not normalized:
+        fail(f"invalid model value in {name}: {val!r}")
+    return normalized
 
 
 def load_models_config(home: pathlib.Path | None = None) -> dict:
@@ -172,7 +191,7 @@ def load_models_config(home: pathlib.Path | None = None) -> dict:
 
 def model_has_embedded_effort(model: str) -> bool:
     low = model.lower()
-    return "orchestrator" in low or low.endswith(("-low", "-medium", "-high", "-xhigh"))
+    return "orchestrator" in low or low.endswith(("-low", "-medium", "-high", "-xhigh", "-max"))
 
 
 def parse_and_validate_args(
@@ -226,11 +245,7 @@ def parse_and_validate_args(
                     fail(f"invalid --effort value: {val}")
                 explicit_effort = val
             elif flag == "--model":
-                validated = validate_model_env("--model", val)
-                normalized = normalize_model_spec(validated)
-                if not normalized:
-                    fail(f"invalid --model value: {val!r}")
-                explicit_model = normalized
+                explicit_model = validate_model_env("--model", val)
             elif flag == "--output-format":
                 if val not in VALID_OUTPUT_FORMATS:
                     fail(f"invalid --output-format value: {val}")
@@ -350,20 +365,23 @@ def check_no_workspace_shadowing(roots: list[pathlib.Path]) -> None:
             cur = cur.parent
 
 
+def resolve_fallback_model(home: pathlib.Path | None = None) -> str:
+    env_fallback = validate_model_env(
+        "AGY_REVIEW_FALLBACK_MODEL", os.environ.get("AGY_REVIEW_FALLBACK_MODEL", "")
+    )
+    if env_fallback:
+        return env_fallback
+    models_cfg = load_models_config(home)
+    cfg_fallback = normalize_model_spec(str(models_cfg.get("fallback") or ""))
+    return cfg_fallback or DEFAULT_FALLBACK_MODEL
+
+
 def main() -> None:
     home = _resolve_home()
     paths = _resolve_paths(home)
     check_global_integrity(home)
     sanitized_args, roots, selected_model, model_is_default = parse_and_validate_args(sys.argv[1:], home)
-    models_cfg = load_models_config(home)
-    cfg_fallback = normalize_model_spec(str(models_cfg.get("fallback") or ""))
-    fallback_model = (
-        validate_model_env(
-            "AGY_REVIEW_FALLBACK_MODEL", os.environ.get("AGY_REVIEW_FALLBACK_MODEL", "")
-        )
-        or cfg_fallback
-        or DEFAULT_FALLBACK_MODEL
-    )
+    fallback_model = resolve_fallback_model(home)
     check_no_workspace_shadowing(roots)
 
     env = os.environ.copy()
