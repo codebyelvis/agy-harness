@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -933,6 +934,11 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
             installed_title_script = fake_home / ".gemini" / "harness" / "scripts" / "set_session_title.py"
             self.assertTrue(installed_title_script.is_file())
             self.assertTrue(os.access(installed_title_script, os.X_OK))
+            for extra_script in ("contract_test_router.py", "mr_quality_baseline.py"):
+                p_scr = fake_home / ".gemini" / "harness" / "scripts" / extra_script
+                self.assertTrue(p_scr.is_file(), f"Missing installed script {p_scr}")
+                self.assertTrue(os.access(p_scr, os.X_OK), f"Script not executable: {p_scr}")
+            self.assertTrue((fake_home / ".gemini" / "harness" / "config" / "contract-routes.json").is_file())
             errs, size = chk_mod.check_runtime_home(fake_home)
             self.assertEqual(errs, [], f"Unexpected runtime check errors: {errs}")
             self.assertLessEqual(size, chk_mod.GEMINI_MD_BYTE_LIMIT)
@@ -970,6 +976,10 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
                 rc = inst_mod.main(["--home", str(fake_home), "--mode", "symlink", "--link-agents-shared"])
             self.assertEqual(rc, 0)
             self.assertTrue((fake_home / ".gemini" / "harness" / "hooks" / "harness-guard.py").is_symlink())
+            for extra_script in ("contract_test_router.py", "mr_quality_baseline.py"):
+                p_sym = fake_home / ".gemini" / "harness" / "scripts" / extra_script
+                self.assertTrue(p_sym.is_symlink(), f"Missing symlink script {p_sym}")
+                self.assertTrue(os.access(p_sym, os.X_OK), f"Symlink script not executable: {p_sym}")
             self.assertTrue((fake_home / ".agents" / "skills" / "deep-research").is_symlink())
             errs, _ = chk_mod.check_runtime_home(fake_home)
             self.assertEqual(errs, [], f"Unexpected symlink runtime errors: {errs}")
@@ -1805,6 +1815,277 @@ class SessionTitleSyncTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
+    def _eval(self, cmd: str, cwd: str, policy: dict) -> dict:
+        payload = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "cwd": cwd})
+        return guard.evaluate(payload, policy=policy)
+
+    def _init_repo(self, root: Path, base_branch: str = "main", feature_branch: str = "fix/demo-101") -> tuple[Path, str, dict]:
+        repo = root / "repo"
+        repo.mkdir()
+        env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="elvis",
+            GIT_AUTHOR_EMAIL="elvis@example.com",
+            GIT_COMMITTER_NAME="elvis",
+            GIT_COMMITTER_EMAIL="elvis@example.com",
+        )
+        subprocess.run(["git", "-C", str(repo), "init", "-b", base_branch], check=True, capture_output=True, env=env)
+        (repo / "README.md").write_text("init\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, env=env)
+        base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(repo), "update-ref", f"refs/remotes/origin/{base_branch}", base_sha], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "checkout", "-b", feature_branch], check=True, capture_output=True, env=env)
+        return repo, base_sha, env
+
+    def _commit_file(self, repo: Path, rel_path: str, content: str, env: dict) -> str:
+        target = repo / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", rel_path], check=True, capture_output=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", f"update {rel_path}"], check=True, capture_output=True, env=env)
+        return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    def _write_receipt(
+        self,
+        state_root: Path,
+        run_num: int,
+        *,
+        head_sha: str,
+        merge_base_sha: str,
+        requested_base_ref: str = "origin/main",
+        verdict: str = "PASS",
+        effective_mode: str | None = "dual-arbiter",
+        model: str = "gemini-4-neon-xhigh",
+        working_dirty: bool = False,
+        truncated: bool = False,
+    ) -> None:
+        run_dir = state_root / "evidence" / f"run-{run_num}"
+        att_dir = run_dir / "attempt-1"
+        att_dir.mkdir(parents=True, exist_ok=True)
+        rec: dict = {
+            "evidence_schema_version": 2,
+            "verdict": verdict,
+            "run": str(run_num),
+            "attempt": 1,
+            "verify_exit_code": 0,
+            "reviewer_readonly_verified": True,
+            "failure_kind": None if verdict == "PASS" else "review_rejected",
+            "veto_errors": [],
+        }
+        if effective_mode is not None:
+            rec["pre_mr_execution"] = {
+                "requested_mode": "auto",
+                "effective_mode": effective_mode,
+                "reason": "forced_dual_high_risk" if effective_mode == "dual-arbiter" else "low_risk_single",
+                "coverage_summary": {
+                    "reviewer_a": {"ok": True},
+                    "reviewer_b": {"ok": True},
+                    "arbiter": {"ok": True, "blocking_count": 0, "unresolved_high_severity_count": 0},
+                },
+                "role_models": {
+                    "reviewer_a": {"effective": model},
+                    "reviewer_b": {"effective": model},
+                    "arbiter": {"effective": model},
+                },
+            }
+        (run_dir / "receipt.json").write_text(json.dumps(rec), encoding="utf-8")
+        (att_dir / "git.meta.json").write_text(
+            json.dumps({
+                "base_status": "resolved",
+                "requested_base_ref": requested_base_ref,
+                "merge_base_sha": merge_base_sha,
+                "head_sha": head_sha,
+                "working_dirty": working_dirty,
+                "truncated": truncated,
+            }),
+            encoding="utf-8",
+        )
+
+    def test_pre_mr_receipt_gate_policy_disabled_by_default_and_enforced_when_enabled(self):
+        policy_off = {"pre_mr_receipt_gate": {"enabled": False}}
+        policy_on = {"pre_mr_receipt_gate": {"enabled": True, "default_base_ref": "origin/main"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_root = root / "state_runtime"
+            state_root.mkdir()
+            repo, base_sha, git_env = self._init_repo(root)
+            code_sha = self._commit_file(
+                repo,
+                "src/main/java/DemoService.java",
+                "public class DemoService {\n" + ("    int x = 1;\n" * 40) + "}\n",
+                git_env,
+            )
+            cmd = 'glab mr create --push -b main -t "fix: demo" -d "ok"'
+            with mock.patch.dict(os.environ, {"AUTOLOOP_STATE_ROOT": str(state_root)}):
+                # Disabled policy allows by default
+                self.assertEqual(self._eval(cmd, str(repo), policy_off)["decision"], "allow")
+                # Enabled policy blocks missing evidence
+                self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "deny")
+                # Draft MR allowed
+                self.assertEqual(
+                    self._eval('glab mr create --draft -b main -t "fix: demo" -d "ok"', str(repo), policy_on)["decision"],
+                    "allow",
+                )
+                # ITER_ONLY, FAIL, Carbon downgrade, truncated, dirty, wrong target all denied
+                self._write_receipt(state_root, 10, head_sha=code_sha, merge_base_sha=base_sha, effective_mode=None)
+                self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "deny")
+                self._write_receipt(state_root, 11, head_sha=code_sha, merge_base_sha=base_sha, verdict="FAIL")
+                self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "deny")
+                self._write_receipt(state_root, 12, head_sha=code_sha, merge_base_sha=base_sha, model="gemini-4-carbon-high")
+                self.assertIn("downgraded", self._eval(cmd, str(repo), policy_on)["reason"])
+                self._write_receipt(state_root, 13, head_sha=code_sha, merge_base_sha=base_sha, truncated=True)
+                self.assertIn("truncated", self._eval(cmd, str(repo), policy_on)["reason"])
+                self._write_receipt(state_root, 14, head_sha=code_sha, merge_base_sha=base_sha, working_dirty=True)
+                self.assertIn("dirty", self._eval(cmd, str(repo), policy_on)["reason"])
+                self._write_receipt(state_root, 15, head_sha=code_sha, merge_base_sha=base_sha, requested_base_ref="origin/develop")
+                self.assertIn("does not match", self._eval(cmd, str(repo), policy_on)["reason"])
+
+                # Valid dual-arbiter PASS allows direct, `cd <repo> && glab`, and `env -C <repo> glab`
+                self._write_receipt(state_root, 16, head_sha=code_sha, merge_base_sha=base_sha, verdict="PASS")
+                self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "allow")
+                self.assertEqual(self._eval(f"cd {repo} && {cmd}", "/tmp", policy_on)["decision"], "allow")
+                self.assertEqual(self._eval(f"env -C {repo} {cmd}", "/tmp", policy_on)["decision"], "allow")
+
+                # Newer FAIL on same HEAD overrides older PASS
+                self._write_receipt(state_root, 17, head_sha=code_sha, merge_base_sha=base_sha, verdict="FAIL")
+                self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "deny")
+                self._write_receipt(state_root, 18, head_sha=code_sha, merge_base_sha=base_sha, verdict="PASS")
+                self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "allow")
+
+                # Stale HEAD after new commit denied; bypass env allows; feature-branch update --ready denied
+                self._commit_file(repo, "src/main/java/DemoService.java", "public class DemoService { int x = 2; }\n", git_env)
+                self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "deny")
+                self.assertEqual(self._eval(f"HARNESS_ALLOW_NO_PRE_MR=1 {cmd}", str(repo), policy_on)["decision"], "allow")
+                self.assertEqual(
+                    self._eval('glab api -X POST projects/1/merge_requests -f target_branch=main -f title="fix: a"', str(repo), policy_on)["decision"],
+                    "deny",
+                )
+                self.assertEqual(self._eval("glab mr update 12 --ready", str(repo), policy_on)["decision"], "deny")
+                subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True)
+                self.assertEqual(self._eval("glab mr update 12 --reviewer +reviewer", str(repo), policy_on)["decision"], "allow")
+
+    def test_pure_docs_exempt_but_skill_markdown_and_renames_require_pre_mr_receipt(self):
+        policy_on = {"pre_mr_receipt_gate": {"enabled": True, "default_base_ref": "origin/main"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_root = root / "state_runtime"
+            state_root.mkdir()
+            repo, _, git_env = self._init_repo(root)
+            # Commit a draft doc on base branch first so we can test git mv rename bypass
+            subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True, env=git_env)
+            base2 = self._commit_file(repo, "docs/draft.md", "# draft rule\n" + ("line\n" * 10), git_env)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", base2], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-B", "fix/doc-check", "main"], check=True, capture_output=True, env=git_env)
+            self._commit_file(repo, "docs/说明.md", "# 中文纯文档\n", git_env)
+            cmd = 'glab mr create -b main -t "docs: guide" -d "ok"'
+            with mock.patch.dict(os.environ, {"AUTOLOOP_STATE_ROOT": str(state_root)}):
+                # Pure CJK doc change is exempt (core.quotepath=false)
+                self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "allow")
+                # Renaming docs/draft.md -> skills/demo/SKILL.md MUST NOT bypass receipt gate
+                (repo / "skills" / "demo").mkdir(parents=True, exist_ok=True)
+                subprocess.run(["git", "-C", str(repo), "mv", "docs/draft.md", "skills/demo/SKILL.md"], check=True, capture_output=True, env=git_env)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "move draft into skills"], check=True, capture_output=True, env=git_env)
+                self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "deny")
+
+    def test_contract_router_and_mr_quality_baseline_portable_behavior(self):
+        router = _load_script("agy_contract_router", REPO_ROOT / "scripts" / "contract_test_router.py")
+        baseline = _load_script("agy_mr_baseline", REPO_ROOT / "scripts" / "mr_quality_baseline.py")
+        cfg = {
+            "routes": [
+                {
+                    "name": "skill-contracts",
+                    "enabled": True,
+                    "match_any": ["skills/"],
+                    "kind": "python_pytest",
+                    "command_prefix": "pytest -q",
+                    "targets": ["tests/test_skill_contract.py"],
+                }
+            ]
+        }
+        entries = [
+            {"path": "skills/demo/SKILL.md", "added": 40, "deleted": 10, "is_business": True},
+            {"path": "src/main/java/CacheStore.java", "added": 950, "deleted": 50, "is_business": True},
+            {"path": "src/main/java/BatchScheduler.java", "added": 600, "deleted": 20, "is_business": True},
+            {"path": "tests/test_harness.py", "added": 500, "deleted": 0, "is_business": not router._is_test_or_plain_doc("tests/test_harness.py")},
+        ]
+        self.assertTrue(router._is_test_or_plain_doc("tests/test_harness.py"))
+        self.assertTrue(router._is_test_or_plain_doc("test/unit_check.py"))
+        self.assertFalse(router._is_test_or_plain_doc("skills/demo/SKILL.md"))
+        self.assertEqual(baseline.classify_domain(["tests/test_harness.py"]), "Other")
+        # Paginated JSON array parser handles trailing empty page and matrix subscripts `a[i][j]`
+        parsed_pages = baseline._parse_paginated_json_array('[{"diff": "x = a[i][j] + [a][b]"}][{"id": 2}][]')
+        self.assertEqual(len(parsed_pages), 2)
+        self.assertEqual(parsed_pages[0]["diff"], "x = a[i][j] + [a][b]")
+
+        rep = router.route_contract_tests(None, entries, config=cfg, check_exists=False)
+        self.assertEqual(rep["business_files_count"], 3)
+        self.assertEqual(rep["size_telemetry"]["test_doc_churn"], 500)
+        self.assertEqual(rep["matched_rules"], ["skill-contracts"])
+        self.assertEqual(rep["commands"][0]["command"], "pytest -q tests/test_skill_contract.py")
+        self.assertEqual(rep["size_telemetry"]["risk_tier"], "high_risk_xl")
+        self.assertGreaterEqual(len(rep["size_telemetry"]["warnings"]), 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = Path(tmp) / "state_runtime"
+            full_ok = "a1b2c3d4" + "0" * 32
+            full_fail = "b2c3d4e5" + "f" * 32
+            for rnum, sha, verdict, is_pm in (
+                (1, full_ok, "PASS", True),
+                (2, full_fail, "FAIL", True),
+                (3, full_ok, "PASS", False),  # Later non-pre-mr iter run must NOT shadow official pre-mr PASS
+            ):
+                att = state_root / "evidence" / f"run-{rnum}" / "attempt-1"
+                att.mkdir(parents=True, exist_ok=True)
+                rec_obj: dict = {"run": str(rnum), "attempt": 1, "verdict": verdict, "verify_exit_code": 0}
+                if is_pm:
+                    rec_obj["pre_mr_execution"] = {
+                        "effective_mode": "dual-arbiter",
+                        "role_models": {"reviewer_a": {"effective": "gemini-4-neon-xhigh"}},
+                    }
+                (att.parent / "receipt.json").write_text(json.dumps(rec_obj), encoding="utf-8")
+                (att / "git.meta.json").write_text(
+                    json.dumps({"head_sha": sha, "working_dirty": False, "truncated": False, "requested_base_ref": "origin/main"}),
+                    encoding="utf-8",
+                )
+            idx = baseline.index_local_pre_mr_receipts(state_root)
+            records = [
+                {
+                    "iid": 10,
+                    "author": "alice",
+                    "title": "fix(core): isolate cache identity (#101)",
+                    "description": "",
+                    "created_at": "2026-12-24T10:00:00+08:00",
+                    "merged_at": "2026-12-24T12:00:00+08:00",
+                    "sha": "b2c3d4e5",  # Short 8-char SHA matching 40-char receipt key
+                    "churn": 2000,
+                    "paths": ["src/main/java/CacheStore.java"],
+                    "reviews": [{"confirmed": 2}, {"confirmed": 1}, {"confirmed": 0}],
+                },
+                {
+                    "iid": 11,
+                    "author": "alice",
+                    "title": "fix(ui): drawer view (#101)",
+                    "description": "",
+                    "created_at": "2026-12-24T10:30:00+08:00",
+                    "merged_at": "2026-12-24T11:30:00+08:00",
+                    "sha": "a1b2c3d4",  # Short 8-char SHA + later iter run-3 must still resolve PASS from run-1
+                    "churn": 500,
+                    "paths": ["web/Drawer.tsx"],
+                    "reviews": [{"confirmed": 0}],
+                },
+            ]
+            b = baseline.compute_baseline(records, author_filter="alice", receipt_index=idx)
+            self.assertEqual(b["issue_count"], 1)
+            self.assertEqual(b["summary"]["total_valid_findings"], 3)
+            self.assertEqual(b["summary"]["exact_dual_pass_count"], 1)
+            self.assertEqual(b["summary"]["unclosed_fail_count"], 1)
+            md = baseline.render_markdown(b, "test")
+            self.assertIn("#101", md)
+            self.assertIn("!10, !11", md)
 
 
 if __name__ == "__main__":

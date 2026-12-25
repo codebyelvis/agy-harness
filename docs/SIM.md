@@ -248,3 +248,29 @@ Author: elvis
   ]
 }
 ```
+
+### sim-mr-quality-p0-gate-router-baseline: MR 交付质量 P0 三件套（策略驱动 L0 SHA 级收据门禁、契约测试路由与需求级周报基线）
+
+```json
+{
+  "schema": "agy-sim/v1",
+  "id": "sim-mr-quality-p0-gate-router-baseline",
+  "surface": "hooks/harness-guard.py#pre_mr_receipt_gate + scripts/{contract_test_router.py,mr_quality_baseline.py,install.py} + config/{harness-policy,contract-routes}.example.json + skills/autoloop/SKILL.md",
+  "status": "active",
+  "root_cause": "Multi-MR retrospective forensics showed that most escaped first-round review defects stemmed from submitting after an unclosed local pre-mr FAIL or single-pass low-tier downgrade, missing cross-module contract tests during local verify, and tracking raw MR pass rates without issue-level defect totals or R2 recurrence counts.",
+  "origin_anchor": "2026-12-24 weekly MR retrospective & independent cross-model critique (P0-1 receipt voucher gate, P0-2 path-to-contract router, P0-3 non-blocking size telemetry and issue-grouped baseline)",
+  "retirement_basis": "",
+  "reopen_condition": "",
+  "attempts": [
+    {
+      "date": "2026-12-24",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Added policy-driven pre_mr_receipt_gate (default enabled=false in config/harness-policy.example.json) in hooks/harness-guard.py enforcing exact HEAD SHA, resolved target/merge-base, verdict=PASS, dual-arbiter coverage, anti-downgrade model floor, and latest-run authority before non-draft glab mr submission; added portable scripts/contract_test_router.py (external contract-routes.json + generic fallback + non-blocking >600/>1500/+300 size/lifecycle warnings) wired into skills/autoloop/SKILL.md; added portable scripts/mr_quality_baseline.py (issue-grouped R1+R2+ findings, density, exact R1 SHA receipt coverage); updated scripts/install.py and tests/test_harness.py.",
+      "predicted": "check_privacy.py (0 findings), check_harness.py --repo-check (GEMINI.md=3170/3500 B, SIM OK), full unittest suite, and autoloop independent readonly review all pass cleanly.",
+      "observed": "fixed (R2): R1 autoloop review caught 1 P1 (git diff rename bypass) and 3 P2s (paginated JSON regex crash + notes missing --paginate, short SHA lookup & post-PASS non-pre-mr shadowing, top-level tests/test_*.py misclassified as business code); all 4 root causes fixed with regression tests, and R2 independent review returned PASS (0 blocking); check_privacy.py PASS (0 findings/35 files), check_harness.py --repo-check PASS (GEMINI.md=3170/3500 B, SIM OK), unittest 22/22 OK.",
+      "outcome": "fixed",
+      "ablation_ref": ""
+    }
+  ]
+}
+```

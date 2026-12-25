@@ -374,6 +374,14 @@ def install(args: argparse.Namespace) -> list[str]:
             dry_run=dry_run,
             actions=actions,
         )
+        _deploy_file(
+            REPO_ROOT / "config" / "contract-routes.example.json",
+            home / ".gemini" / "harness" / "config" / "contract-routes.json",
+            mode="copy",
+            overwrite=force,
+            dry_run=dry_run,
+            actions=actions,
+        )
 
     # 2. Managed runtime components (L0 hooks, read-only review sandbox, docs, scripts)
     managed_files = [
@@ -387,6 +395,8 @@ def install(args: argparse.Namespace) -> list[str]:
         (REPO_ROOT / "scripts" / "check_harness.py", home / ".gemini" / "harness" / "scripts" / "check_harness.py", True),
         (REPO_ROOT / "scripts" / "ablation_bench.py", home / ".gemini" / "harness" / "scripts" / "ablation_bench.py", True),
         (REPO_ROOT / "scripts" / "set_session_title.py", home / ".gemini" / "harness" / "scripts" / "set_session_title.py", True),
+        (REPO_ROOT / "scripts" / "contract_test_router.py", home / ".gemini" / "harness" / "scripts" / "contract_test_router.py", True),
+        (REPO_ROOT / "scripts" / "mr_quality_baseline.py", home / ".gemini" / "harness" / "scripts" / "mr_quality_baseline.py", True),
     ]
     for src, dst, is_exec in managed_files:
         _deploy_file(

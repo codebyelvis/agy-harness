@@ -53,7 +53,7 @@ python3 "$CTL" match --cwd "$TARGET_CWD"
 
 ### 2. 职责边界内根因实现与本地快检
 - 严守任务边界不碰无关模块，但在当前职责内**拒绝创可贴式最小改动**：优先直击根因、消除同处死代码、遵守编码反膨胀 5 原则。
-- 本地先跑一次 `verify_cmd` 确认基础全绿。
+- 本地先跑一次 `python3 ~/.gemini/harness/scripts/contract_test_router.py --cwd "$TARGET_CWD" --base-ref "origin/<target_branch>"` 获取按路径命中的最小契约测试命令与变更规模预警（`>600` 提示、`>1500` 高风险标注），将命中契约测试并入 `verify_cmd` 后本地跑绿（开启 `pre_mr_receipt_gate` 策略时，非 Draft `glab mr create` 受 L0 SHA 级 `pre-mr PASS` 收据保护）。
 
 ### 3. 后台隔离验证与独立只读审查（`run`）
 ```bash

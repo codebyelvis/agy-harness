@@ -60,5 +60,34 @@
       "with_any_args": ["-p", "--print"],
       "reason": "Dormant `pi -p` review channel is disabled; use `~/.gemini/antigravity-cli/bin/agy-readonly-review` instead."
     }
-  ]
+  ],
+  "pre_mr_receipt_gate": {
+    "enabled": false,
+    "default_base_ref": "origin/main",
+    "bypass_env": "HARNESS_ALLOW_NO_PRE_MR",
+    "tiny_churn_limit": 30,
+    "pure_doc_exts": [".md", ".txt", ".rst"],
+    "pure_doc_prefixes": ["docs/", "ops/", ".gitlab/", ".github/"],
+    "non_doc_prefixes": ["skills/", "prompts/"],
+    "high_risk_tokens": [
+      "auth",
+      "security",
+      "permission",
+      "migration",
+      "mapper",
+      "dao",
+      "repository",
+      "connector",
+      "gateway",
+      "executor",
+      "transaction",
+      "snapshot",
+      "idempotency",
+      "hooks/",
+      "scripts/"
+    ],
+    "high_risk_exts": [".java", ".py", ".sql", ".ts", ".tsx", ".js", ".jsx", ".kt", ".swift"],
+    "low_tier_model_pattern": "(?:^|[-_/:])(carbon|flash|lite|mini|haiku)(?:$|[-_/:])",
+    "integration_branch_pattern": "^(?:main|master|develop|dev|release/.*|feature/\\d+\\.\\d+(?:\\.\\d+)?)$"
+  }
 }

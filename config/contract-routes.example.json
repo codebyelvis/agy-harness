@@ -1,0 +1,32 @@
+{
+  "_comment": "Optional machine-local path-to-minimal-contract-test rules for scripts/contract_test_router.py. Customize match_any and targets for your repository.",
+  "size_thresholds": {
+    "warn_churn": 600,
+    "high_risk_churn": 1500,
+    "single_business_file_add_warn": 300
+  },
+  "routes": [
+    {
+      "name": "skill-and-schema-contracts",
+      "enabled": false,
+      "match_any": ["skills/", "schemas/"],
+      "kind": "python_pytest",
+      "command_prefix": "pytest -q",
+      "targets": [
+        "tests/test_skill_contract.py",
+        "tests/test_schema_contract.py"
+      ]
+    },
+    {
+      "name": "backend-service-contracts",
+      "enabled": false,
+      "match_any": ["src/main/java/"],
+      "kind": "java_mvn",
+      "command_prefix": "mvn test",
+      "module": "service",
+      "targets": [
+        "ExampleServiceContractTest"
+      ]
+    }
+  ]
+}

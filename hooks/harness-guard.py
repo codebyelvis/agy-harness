@@ -11,6 +11,7 @@ Deterministic, low-latency checks for boundaries native permissions.deny does no
    - `workbench_isolation`: block cross-project writes (direct or via obsidian CLI) into a dedicated workbench.
    - `required_build_tools`: enforce pinned build binary and required flags (e.g., Maven settings).
    - `blocked_commands`: block retired or dormant review CLI invocations (e.g., `pi -p`).
+   - `pre_mr_receipt_gate`: require a verified official `pre-mr` PASS receipt matching current HEAD & target before non-draft `glab mr` submission.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -1108,6 +1110,622 @@ def _arg_matches_required_flag(arg: str, flag: str) -> bool:
     return False
 
 
+DEFAULT_PRE_MR_LOW_TIER_MODEL_RE = r"(?:^|[-_/:])(carbon|flash|lite|mini|haiku)(?:$|[-_/:])"
+DEFAULT_PRE_MR_INTEGRATION_BRANCH_RE = r"^(?:main|master|develop|dev|release/.*|feature/\d+\.\d+(?:\.\d+)?)$"
+DEFAULT_PRE_MR_PURE_DOC_EXTS = (".md", ".txt", ".rst")
+DEFAULT_PRE_MR_PURE_DOC_PREFIXES = ("docs/", "ops/", ".gitlab/", ".github/")
+DEFAULT_PRE_MR_NON_DOC_PREFIXES = ("skills/", "prompts/")
+DEFAULT_PRE_MR_HIGH_RISK_TOKENS = (
+    "auth",
+    "security",
+    "permission",
+    "migration",
+    "mapper",
+    "dao",
+    "repository",
+    "connector",
+    "gateway",
+    "executor",
+    "transaction",
+    "snapshot",
+    "idempotency",
+    "hooks/",
+    "scripts/",
+)
+DEFAULT_PRE_MR_HIGH_RISK_EXTS = (".java", ".py", ".sql", ".ts", ".tsx", ".js", ".jsx", ".kt", ".swift")
+PRE_MR_MAX_RUNS_SCAN = 200
+GLAB_API_MR_CREATE_PATH_RE = re.compile(r"/merge_requests(?:[?#].*)?$", re.IGNORECASE)
+
+
+def _split_shell_segments_whitespace(command: str) -> list[list[str]]:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&()\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return []
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in SHELL_SEPARATORS or (tok and set(tok) <= set(";|&()\n")):
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _run_git_short(repo_cwd: str, git_args: list[str], timeout: float = 2.0) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_cwd, *git_args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode, (proc.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def _normalize_branch_ref(ref: str) -> str:
+    s = (ref or "").strip().strip("\"'")
+    for prefix in ("refs/remotes/origin/", "refs/heads/", "origin/"):
+        if s.startswith(prefix):
+            return s[len(prefix) :]
+    return s
+
+
+def _parse_pre_mr_gate_cfg(policy: dict[str, Any]) -> dict[str, Any] | None:
+    raw = policy.get("pre_mr_receipt_gate")
+    if not isinstance(raw, dict) or not raw.get("enabled", False):
+        return None
+    low_pat = str(raw.get("low_tier_model_pattern") or DEFAULT_PRE_MR_LOW_TIER_MODEL_RE)
+    int_pat = str(raw.get("integration_branch_pattern") or DEFAULT_PRE_MR_INTEGRATION_BRANCH_RE)
+    try:
+        low_re = re.compile(low_pat, re.IGNORECASE)
+    except re.error:
+        low_re = re.compile(DEFAULT_PRE_MR_LOW_TIER_MODEL_RE, re.IGNORECASE)
+    try:
+        int_re = re.compile(int_pat, re.IGNORECASE)
+    except re.error:
+        int_re = re.compile(DEFAULT_PRE_MR_INTEGRATION_BRANCH_RE, re.IGNORECASE)
+    return {
+        "default_base_ref": str(raw.get("default_base_ref") or "origin/main").strip() or "origin/main",
+        "bypass_env": str(raw.get("bypass_env") or "HARNESS_ALLOW_NO_PRE_MR").strip() or "HARNESS_ALLOW_NO_PRE_MR",
+        "tiny_churn_limit": int(raw.get("tiny_churn_limit", 30)),
+        "pure_doc_exts": frozenset(str(x).lower() for x in (raw.get("pure_doc_exts") or DEFAULT_PRE_MR_PURE_DOC_EXTS)),
+        "pure_doc_prefixes": tuple(str(x).lower() for x in (raw.get("pure_doc_prefixes") or DEFAULT_PRE_MR_PURE_DOC_PREFIXES)),
+        "non_doc_prefixes": tuple(str(x).lower() for x in (raw.get("non_doc_prefixes") or DEFAULT_PRE_MR_NON_DOC_PREFIXES)),
+        "high_risk_tokens": tuple(str(x).lower() for x in (raw.get("high_risk_tokens") or DEFAULT_PRE_MR_HIGH_RISK_TOKENS)),
+        "high_risk_exts": frozenset(str(x).lower() for x in (raw.get("high_risk_exts") or DEFAULT_PRE_MR_HIGH_RISK_EXTS)),
+        "low_tier_re": low_re,
+        "integration_branch_re": int_re,
+    }
+
+
+def _is_pure_non_exec_doc(path: str, cfg: dict[str, Any]) -> bool:
+    norm = path.strip().replace("\\", "/").lstrip("./").lower()
+    for ndp in cfg["non_doc_prefixes"]:
+        if norm.startswith(ndp) or f"/{ndp}" in norm:
+            return False
+    if norm.startswith(cfg["pure_doc_prefixes"]):
+        return True
+    return Path(norm).suffix in cfg["pure_doc_exts"]
+
+
+def _is_pre_mr_high_risk_path(path: str, cfg: dict[str, Any]) -> bool:
+    norm = path.strip().replace("\\", "/").lstrip("./").lower()
+    if any(norm.startswith(ndp) or f"/{ndp}" in norm for ndp in cfg["non_doc_prefixes"]):
+        return True
+    if Path(norm).suffix in cfg["high_risk_exts"]:
+        return True
+    return any(tok in norm for tok in cfg["high_risk_tokens"])
+
+
+def _is_pre_mr_exempt_diff(changed_files: list[str], total_churn: int, cfg: dict[str, Any]) -> bool:
+    if not changed_files:
+        return False
+    if all(_is_pure_non_exec_doc(p, cfg) for p in changed_files):
+        return True
+    if total_churn <= cfg["tiny_churn_limit"] and not any(_is_pre_mr_high_risk_path(p, cfg) for p in changed_files):
+        return True
+    return False
+
+
+def _extract_model_from_argv_file(argv_path: Path) -> str:
+    if not argv_path.is_file():
+        return ""
+    try:
+        arr = json.loads(argv_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if not isinstance(arr, list):
+        return ""
+    for idx, tok in enumerate(arr):
+        if tok in ("--model", "-m") and idx + 1 < len(arr) and isinstance(arr[idx + 1], str):
+            return arr[idx + 1].strip()
+        if isinstance(tok, str) and tok.startswith("--model="):
+            return tok.split("=", 1)[1].strip()
+    return ""
+
+
+def _extract_effective_role_models(pre_mr: dict[str, Any], attempt_dir: Path) -> dict[str, str]:
+    models: dict[str, str] = {}
+    rm = pre_mr.get("role_models")
+    if isinstance(rm, dict):
+        for role, info in rm.items():
+            if isinstance(info, dict):
+                eff = str(info.get("effective") or "").strip()
+                if eff:
+                    models[role] = eff
+            elif isinstance(info, str) and info.strip():
+                models[role] = info.strip()
+    if not models:
+        pm_dir = attempt_dir / "pre-mr"
+        for role in ("reviewer_a", "reviewer_b", "arbiter"):
+            m = _extract_model_from_argv_file(pm_dir / f"{role}.argv.json")
+            if m:
+                models[role] = m
+    return models
+
+
+def _validate_pre_mr_receipt_candidate(
+    run_dir: Path,
+    receipt: dict[str, Any],
+    git_meta: dict[str, Any],
+    *,
+    source_sha: str,
+    target_branch: str,
+    expected_merge_base: str,
+    has_high_risk: bool,
+    cfg: dict[str, Any],
+) -> tuple[bool, str]:
+    run_id = str(receipt.get("run") or run_dir.name)
+    if str(git_meta.get("head_sha") or "").strip() != source_sha:
+        return False, ""
+    if git_meta.get("base_status") != "resolved":
+        return False, f"run-{run_id} lacks a resolved base_ref (base_status={git_meta.get('base_status')!r})"
+    if git_meta.get("working_dirty") is not False:
+        return False, f"run-{run_id} audited a dirty workspace (working_dirty=true)"
+    if git_meta.get("truncated") is not False:
+        return False, f"run-{run_id} had a truncated diff (truncated=true)"
+    if target_branch:
+        req_base = _normalize_branch_ref(str(git_meta.get("requested_base_ref") or ""))
+        if req_base and req_base != _normalize_branch_ref(target_branch):
+            return False, f"run-{run_id} targeted {req_base!r}, which does not match {target_branch!r}"
+        rec_mb = str(git_meta.get("merge_base_sha") or "").strip()
+        if expected_merge_base and rec_mb and rec_mb != expected_merge_base:
+            return False, f"run-{run_id} merge-base ({rec_mb[:9]}) != current target merge-base ({expected_merge_base[:9]})"
+
+    verdict = str(receipt.get("verdict") or "").strip().upper()
+    if verdict != "PASS":
+        fk = receipt.get("failure_kind") or verdict or "FAIL"
+        return False, f"latest receipt run-{run_id} for HEAD is {verdict or 'UNKNOWN'} ({fk}); re-run to PASS after fixing"
+    if receipt.get("verify_exit_code") != 0:
+        return False, f"run-{run_id} verify failed (exit={receipt.get('verify_exit_code')})"
+    if receipt.get("reviewer_readonly_verified") is not True:
+        return False, f"run-{run_id} failed readonly reviewer verification"
+    if receipt.get("veto_errors"):
+        return False, f"run-{run_id} has unresolved veto_errors"
+
+    pre_mr = receipt.get("pre_mr_execution")
+    if not isinstance(pre_mr, dict):
+        return False, f"run-{run_id} was an iterative single-pass run (not official pre-mr)"
+
+    eff_mode = str(pre_mr.get("effective_mode") or "").strip()
+    reason = str(pre_mr.get("reason") or "").strip()
+    if eff_mode == "dual-arbiter":
+        cov = pre_mr.get("coverage_summary") or {}
+        if not (
+            isinstance(cov, dict)
+            and (cov.get("reviewer_a") or {}).get("ok") is True
+            and (cov.get("reviewer_b") or {}).get("ok") is True
+            and (cov.get("arbiter") or {}).get("ok") is True
+            and (cov.get("arbiter") or {}).get("blocking_count", 1) == 0
+            and (cov.get("arbiter") or {}).get("unresolved_high_severity_count", 1) == 0
+        ):
+            return False, f"run-{run_id} dual-arbiter coverage or blocking count did not clear"
+    elif eff_mode == "single":
+        if has_high_risk or not reason.startswith("low_risk"):
+            return False, f"run-{run_id} ran single mode (reason={reason!r}); code/high-risk changes require dual-arbiter"
+        cov = pre_mr.get("coverage_summary") or {}
+        single_cov = cov.get("single") if isinstance(cov.get("single"), dict) else cov
+        if not isinstance(single_cov, dict) or single_cov.get("ok") is not True or single_cov.get("blocking_count", 0) != 0:
+            return False, f"run-{run_id} single-mode coverage or blocking count failed"
+    else:
+        return False, f"run-{run_id} has invalid pre-mr effective_mode={eff_mode!r}"
+
+    attempt = receipt.get("attempt") or 1
+    role_models = _extract_effective_role_models(pre_mr, run_dir / f"attempt-{attempt}")
+    for role, model_name in role_models.items():
+        if cfg["low_tier_re"].search(model_name):
+            return False, f"run-{run_id} role {role} downgraded to low-tier model {model_name!r}"
+    return True, f"run-{run_id}"
+
+
+def _find_pre_mr_receipt_verdict(
+    *,
+    source_sha: str,
+    target_branch: str,
+    expected_merge_base: str,
+    has_high_risk: bool,
+    cfg: dict[str, Any],
+) -> tuple[bool, str]:
+    _, runtime_real, _ = _autoloop_protected_roots()
+    ev_root = runtime_real / "evidence"
+    if not ev_root.is_dir():
+        return False, "no autoloop evidence directory found (official pre-mr has not been executed)"
+
+    def _run_sort_key(p: Path) -> tuple[int, float]:
+        m = re.match(r"^run-(\d+)$", p.name)
+        num = int(m.group(1)) if m else -1
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            mt = 0.0
+        return (num, mt)
+
+    run_dirs = sorted(
+        (d for d in ev_root.iterdir() if d.is_dir() and d.name.startswith("run-")),
+        key=_run_sort_key,
+        reverse=True,
+    )[:PRE_MR_MAX_RUNS_SCAN]
+
+    first_head_issue = ""
+    for run_dir in run_dirs:
+        rp = run_dir / "receipt.json"
+        if not rp.is_file():
+            continue
+        try:
+            receipt = json.loads(rp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(receipt, dict):
+            continue
+        attempt = receipt.get("attempt") or 1
+        gm_path = run_dir / f"attempt-{attempt}" / "git.meta.json"
+        if not gm_path.is_file():
+            continue
+        try:
+            git_meta = json.loads(gm_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(git_meta, dict):
+            continue
+        ok, diag = _validate_pre_mr_receipt_candidate(
+            run_dir,
+            receipt,
+            git_meta,
+            source_sha=source_sha,
+            target_branch=target_branch,
+            expected_merge_base=expected_merge_base,
+            has_high_risk=has_high_risk,
+            cfg=cfg,
+        )
+        if ok:
+            return True, diag
+        if diag:
+            if not first_head_issue:
+                first_head_issue = diag
+            if (
+                isinstance(receipt.get("pre_mr_execution"), dict)
+                and (
+                    not target_branch
+                    or _normalize_branch_ref(str(git_meta.get("requested_base_ref") or ""))
+                    == _normalize_branch_ref(target_branch)
+                )
+            ):
+                return False, first_head_issue
+
+    if first_head_issue:
+        return False, first_head_issue
+    return False, f"no verified official pre-mr PASS receipt matches HEAD ({source_sha[:9]})"
+
+
+def _parse_glab_mr_submission(rest: list[str]) -> tuple[bool, str, str, str]:
+    if not rest:
+        return False, "", "", ""
+    pos: list[str] = []
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in ("-R", "--repo"):
+            i += 2
+            continue
+        if tok.startswith("--repo="):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        pos.append(tok)
+        i += 1
+        if len(pos) >= 3:
+            break
+    if not pos:
+        return False, "", "", ""
+    sub1 = pos[0].lower()
+    sub2 = pos[1].lower() if len(pos) >= 2 else ""
+
+    if sub1 == "mr" and sub2 == "create":
+        is_draft = False
+        title = ""
+        source_branch = ""
+        target_branch = ""
+        j = 0
+        while j < len(rest):
+            tok = rest[j]
+            if tok == "--draft":
+                is_draft = True
+            elif tok in ("-t", "--title") and j + 1 < len(rest):
+                title = rest[j + 1]
+                j += 2
+                continue
+            elif tok.startswith(("--title=", "-t=")):
+                title = tok.split("=", 1)[1]
+            elif tok in ("-b", "--target-branch") and j + 1 < len(rest):
+                target_branch = rest[j + 1]
+                j += 2
+                continue
+            elif tok.startswith(("--target-branch=", "-b=")):
+                target_branch = tok.split("=", 1)[1]
+            elif tok in ("-s", "--source-branch") and j + 1 < len(rest):
+                source_branch = rest[j + 1]
+                j += 2
+                continue
+            elif tok.startswith(("--source-branch=", "-s=")):
+                source_branch = tok.split("=", 1)[1]
+            j += 1
+        if is_draft or re.match(r"^\s*(?:draft|wip)\s*:", title.strip("\"'"), re.IGNORECASE):
+            return False, "", "", ""
+        return True, "mr_create", source_branch.strip("\"'"), target_branch.strip("\"'")
+
+    if sub1 == "mr" and sub2 == "update":
+        marks_ready = False
+        adds_agent_reviewer = False
+        target_branch = ""
+        j = 0
+        while j < len(rest):
+            tok = rest[j]
+            if tok == "--ready":
+                marks_ready = True
+            elif tok == "--reviewer" and j + 1 < len(rest):
+                vals = [v.strip().lower() for v in rest[j + 1].split(",")]
+                if any(v in ("reviewer", "+reviewer") for v in vals):
+                    adds_agent_reviewer = True
+                j += 2
+                continue
+            elif tok.startswith("--reviewer="):
+                vals = [v.strip().lower() for v in tok.split("=", 1)[1].split(",")]
+                if any(v in ("reviewer", "+reviewer") for v in vals):
+                    adds_agent_reviewer = True
+            elif tok in ("-b", "--target-branch") and j + 1 < len(rest):
+                target_branch = rest[j + 1]
+                j += 2
+                continue
+            elif tok.startswith(("--target-branch=", "-b=")):
+                target_branch = tok.split("=", 1)[1]
+            j += 1
+        if marks_ready or adds_agent_reviewer:
+            return True, "mr_update_review", "", target_branch.strip("\"'")
+        return False, "", "", ""
+
+    if sub1 == "api":
+        api_idx = next((idx for idx, t in enumerate(rest) if t.lower() == "api"), 0)
+        api_args = rest[api_idx + 1 :]
+        method = ""
+        endpoint = ""
+        has_write_body = False
+        is_draft = False
+        title = ""
+        source_branch = ""
+        target_branch = ""
+        j = 0
+        flags_with_arg = {"-H", "--header", "-R", "--repo", "--hostname", "--paginate-field"}
+        while j < len(api_args):
+            tok = api_args[j]
+            if tok in ("-X", "--method") and j + 1 < len(api_args):
+                method = api_args[j + 1].strip().upper()
+                j += 2
+                continue
+            elif tok.startswith("--method="):
+                method = tok.split("=", 1)[1].strip().upper()
+            elif tok in ("-f", "-F", "--field", "--raw-field") and j + 1 < len(api_args):
+                has_write_body = True
+                kv = api_args[j + 1]
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    kl = k.strip().lower()
+                    vs = v.strip().strip("\"'")
+                    if kl == "draft" and vs.lower() == "true":
+                        is_draft = True
+                    elif kl == "title":
+                        title = vs
+                    elif kl == "source_branch":
+                        source_branch = vs
+                    elif kl == "target_branch":
+                        target_branch = vs
+                j += 2
+                continue
+            elif tok.startswith(("--field=", "--raw-field=")):
+                has_write_body = True
+                kv = tok.split("=", 1)[1]
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    kl = k.strip().lower()
+                    vs = v.strip().strip("\"'")
+                    if kl == "draft" and vs.lower() == "true":
+                        is_draft = True
+                    elif kl == "title":
+                        title = vs
+                    elif kl == "source_branch":
+                        source_branch = vs
+                    elif kl == "target_branch":
+                        target_branch = vs
+            elif tok == "--input" and j + 1 < len(api_args):
+                has_write_body = True
+                j += 2
+                continue
+            elif tok.startswith("--input="):
+                has_write_body = True
+            elif tok in flags_with_arg:
+                j += 2
+                continue
+            elif not tok.startswith("-") and not endpoint:
+                endpoint = tok
+            j += 1
+        effective_method = method or ("POST" if has_write_body else "GET")
+        if (
+            effective_method == "POST"
+            and endpoint
+            and GLAB_API_MR_CREATE_PATH_RE.search(endpoint)
+            and not is_draft
+            and not re.match(r"^\s*(?:draft|wip)\s*:", title, re.IGNORECASE)
+        ):
+            return True, "api_mr_create", source_branch, target_branch
+
+    return False, "", "", ""
+
+
+def _check_glab_pre_mr_receipt(
+    cmd_text: str,
+    eff_cwd: str,
+    cfg: dict[str, Any],
+    home: Path,
+) -> dict[str, str] | None:
+    bypass_env = cfg["bypass_env"]
+    if os.environ.get(bypass_env, "0") == "1":
+        return None
+    glab_dir: Path | None = (
+        Path(os.path.realpath(str(_expand_path(eff_cwd, home))))
+        if eff_cwd.strip()
+        else None
+    )
+    for gseg in _split_shell_segments_whitespace(cmd_text):
+        env_vars, exe, rest, chdir_targets = _unwrap_command(gseg)
+        if not exe:
+            continue
+        exe_name = Path(exe).name.lower()
+        if exe_name in ("cd", "pushd"):
+            target_dir = next((a for a in rest if not a.startswith("-")), "")
+            if target_dir:
+                resolved_cd = _resolve_shell_path(target_dir, glab_dir, home)
+                if resolved_cd is not None:
+                    glab_dir = resolved_cd
+            else:
+                glab_dir = home
+            continue
+        if exe_name != "glab":
+            continue
+        if env_vars.get(bypass_env) == "1":
+            continue
+        requires_gate, action_kind, source_branch, target_branch = _parse_glab_mr_submission(rest)
+        if not requires_gate:
+            continue
+        seg_dir = glab_dir
+        for d in chdir_targets:
+            resolved_d = _resolve_shell_path(d, seg_dir, home)
+            if resolved_d is not None:
+                seg_dir = resolved_d
+        repo_cwd = str(seg_dir) if seg_dir is not None else eff_cwd
+        if not repo_cwd or not Path(repo_cwd).is_dir():
+            continue
+        rc_top, repo_top = _run_git_short(repo_cwd, ["rev-parse", "--show-toplevel"])
+        if rc_top != 0 or not repo_top:
+            continue
+        if action_kind == "mr_update_review":
+            rc_br, cur_branch = _run_git_short(repo_cwd, ["branch", "--show-current"])
+            if rc_br != 0 or not cur_branch or cfg["integration_branch_re"].match(cur_branch):
+                continue
+
+        ref_to_resolve = source_branch or "HEAD"
+        rc_sha, source_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", ref_to_resolve])
+        if rc_sha != 0 or not source_sha:
+            rc_sha, source_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", "HEAD"])
+            if rc_sha != 0 or not source_sha:
+                continue
+
+        resolved_base_ref = ""
+        expected_merge_base = ""
+        if target_branch:
+            norm_tgt = _normalize_branch_ref(target_branch)
+            for cand in (f"origin/{norm_tgt}", norm_tgt):
+                rc_c, _ = _run_git_short(repo_cwd, ["rev-parse", "--verify", cand])
+                if rc_c == 0:
+                    resolved_base_ref = cand
+                    rc_mb, mb = _run_git_short(repo_cwd, ["merge-base", cand, source_sha])
+                    if rc_mb == 0 and mb:
+                        expected_merge_base = mb
+                    break
+        else:
+            for cand in (cfg["default_base_ref"], "origin/main", "origin/master", "origin/develop"):
+                rc_c, _ = _run_git_short(repo_cwd, ["rev-parse", "--verify", cand])
+                if rc_c == 0:
+                    resolved_base_ref = cand
+                    break
+
+        changed_files: list[str] = []
+        total_churn = 0
+        if resolved_base_ref:
+            rc_ns, numstat = _run_git_short(
+                repo_cwd,
+                ["-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", f"{resolved_base_ref}...{source_sha}"],
+            )
+            if rc_ns == 0 and numstat:
+                for ln in numstat.splitlines():
+                    parts = ln.split("\t")
+                    if len(parts) >= 3:
+                        a_s, d_s, fpath = parts[0], parts[1], parts[-1].strip()
+                        if " => " in fpath:
+                            unpacked = re.sub(r"\{[^{}]*? => ([^{}]*?)\}", r"\1", fpath)
+                            if " => " in unpacked:
+                                old_p, new_p = unpacked.split(" => ", 1)
+                                for cand_p in (old_p.strip(), new_p.strip()):
+                                    if cand_p:
+                                        changed_files.append(cand_p)
+                            elif unpacked:
+                                changed_files.append(unpacked)
+                        elif fpath:
+                            changed_files.append(fpath)
+                        if a_s.isdigit():
+                            total_churn += int(a_s)
+                        if d_s.isdigit():
+                            total_churn += int(d_s)
+
+        if _is_pre_mr_exempt_diff(changed_files, total_churn, cfg):
+            continue
+
+        has_high_risk = (not changed_files) or any(_is_pre_mr_high_risk_path(p, cfg) for p in changed_files)
+        ok, diag = _find_pre_mr_receipt_verdict(
+            source_sha=source_sha,
+            target_branch=target_branch,
+            expected_merge_base=expected_merge_base,
+            has_high_risk=has_high_risk,
+            cfg=cfg,
+        )
+        if ok:
+            continue
+
+        base_hint = (
+            f"origin/{_normalize_branch_ref(target_branch)}"
+            if target_branch
+            else (resolved_base_ref or cfg["default_base_ref"])
+        )
+        return _deny(
+            f"Blocked by harness-guard: pre-mr receipt check failed before MR submission ({diag}).\n"
+            f"Run official dual pre-mr to PASS for current HEAD:\n"
+            f"  python3 ~/.gemini/harness/autoloop/autoloop_ctl.py run --cwd {repo_top} --review-profile pre-mr --base-ref {base_hint}\n"
+            f"(Set {bypass_env}=1 only for explicit emergency overrides.)"
+        )
+    return None
+
+
 def check_shell_command(args: dict[str, Any], cwd: str, policy: dict[str, Any]) -> dict[str, str]:
     cmd_text = None
     for key in ("CommandLine", "command", "cmd"):
@@ -1125,12 +1743,18 @@ def check_shell_command(args: dict[str, Any], cwd: str, policy: dict[str, Any]) 
 
     home = _resolve_home()
     wb_cfg = _parse_workbench_cfg(policy, home)
+    pm_cfg = _parse_pre_mr_gate_cfg(policy)
     build_rules = [
         r for r in (policy.get("required_build_tools") or []) if isinstance(r, dict) and r.get("enabled", True) is not False
     ]
     blocked_rules = [
         r for r in (policy.get("blocked_commands") or []) if isinstance(r, dict) and r.get("enabled", True) is not False
     ]
+
+    if pm_cfg and "glab" in cmd_text.lower():
+        pm_verdict = _check_glab_pre_mr_receipt(cmd_text, eff_cwd, pm_cfg, home)
+        if pm_verdict is not None:
+            return pm_verdict
 
     for seg in _split_shell_segments(cmd_text):
         env_vars, exe, rest, _ = _unwrap_command(seg)
