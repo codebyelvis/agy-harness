@@ -29,7 +29,7 @@ import time
 import uuid
 from pathlib import Path
 
-VALID_ACTIONS = ("delivery", "git_push", "mr_create", "mr_ready", "large_churn")
+VALID_ACTIONS = ("delivery", "git_push", "mr_create", "mr_ready")
 DEFAULT_TTL_SECONDS = 900
 MAX_TTL_SECONDS = 900
 SIGNING_NAMESPACE = "agy-pre-mr-override-v1"

@@ -288,6 +288,15 @@ Author: elvis
       "observed": "fixed: check_privacy.py PASS (0 findings across 37 files), check_harness.py --repo-check PASS (GEMINI.md=3164/3500 B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK), full unittest 25/25 OK (9.657s); queued official dual pre-mr R2.",
       "outcome": "fixed",
       "ablation_ref": ""
+    },
+    {
+      "date": "2026-12-28",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Remediated all 10 findings (6 P1 + 4 P2 + 1 P3) from run-316 pre-mr R2: (1) added pre-mr/single.argv.json & reviewer_b.argv.json to _extract_receipt_repo_identity and added neutral LEGACY_INELIGIBLE classification in _evaluate_historical_pre_mr_run + v5 ledger migration; (2) switched check_shell_command to _split_shell_segments_whitespace so +refspec force-push and SSH URLs tokenize cleanly; (3) handled --no-dry-run/--no-delete and blocked -c include.*/includeIf.*/remote.*/push.*/branch.* overrides; (4) moved GIT_CONFIG_* env check before is_push early return, propagated _inherited_env across sh -c/eval/export/unset, and blocked GIT_DIR/GIT_CONFIG_* on glab MR delivery; (5) expanded shell tamper guard to .git/hooks dir, cd .git/hooks, and keys_root.parents while preserving read-only inspection; (6) skipped historical FAILs already merged into refs/remotes/origin/<target>; (7) resolved HEAD/HEAD:/@ refspecs to cur_branch; (8) unified orphan/no-baseline feature push fallback inside _evaluate_delivery_gate for PreToolUse/pre-push parity; (9) refactored Step 1/4 overrides to two-phase atomic multi-target & cross-target verification; (10) added per-repo incremental last_scanned_by_repo, _REPO_ID_CACHE, updated_at-insensitive writes, and removed dead large_churn action from scripts/pre_mr_override.py.",
+      "predicted": "check_privacy.py PASS (0 findings/39 files), check_harness.py --repo-check PASS, full unittest 28/28 OK, and official pre-mr R3 on origin/main..HEAD passes with 0 blocking findings.",
+      "observed": "fixed: check_privacy.py PASS (0 findings across 39 files), check_harness.py --repo-check PASS (GEMINI.md=3164/3500 B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK), full unittest 28/28 OK (13.831s).",
+      "outcome": "fixed",
+      "ablation_ref": ""
     }
   ]
 }

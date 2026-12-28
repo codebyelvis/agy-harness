@@ -2355,7 +2355,7 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
                 )
                 self.assertEqual(self._eval("git push origin feat/b", str(repo), policy_on)["decision"], "allow")
                 healed = json.loads(state_file.read_text(encoding="utf-8"))
-                self.assertEqual(healed["schema"], "agy-pre-mr-delivery-state/v4")
+                self.assertEqual(healed["schema"], "agy-pre-mr-delivery-state/v5")
                 self.assertEqual(healed["unclosed_fails"], {})
 
                 # Finding #2: Pruned/GC'd historical commit in closed_fails MUST NOT deadlock non-shallow repo,
@@ -2446,6 +2446,219 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
                     "git -c alias.p=push p origin feat/b",
                 ):
                     self.assertEqual(self._eval(hijack_cmd, str(repo), policy_on)["decision"], "deny", hijack_cmd)
+
+    def test_r3_remediation_all_ten_review_findings(self):
+        """Regression suite covering all 10 blocking/P3 findings from run-316 pre-mr R2."""
+        override_mod = _load_script("agy_pre_mr_override_r3", REPO_ROOT / "scripts" / "pre_mr_override.py")
+        pre_push_mod = _load_script("agy_git_pre_push_r3", REPO_ROOT / "hooks" / "git-pre-push-guard.py")
+        self.assertNotIn("large_churn", override_mod.VALID_ACTIONS)
+
+        policy_on = {
+            "pre_mr_receipt_gate": {
+                "enabled": True,
+                "default_base_ref": "origin/main",
+                "integration_refs": ["origin/main", "origin/develop"],
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            state_root = root / "state_runtime"
+            state_root.mkdir()
+            key_dir = fake_home / ".gemini" / "harness" / "keys"
+            key_dir.mkdir(parents=True, mode=0o700)
+            priv_key = key_dir / "test_ed25519"
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", override_mod.SIGNER_PRINCIPAL, "-f", str(priv_key)],
+                check=True,
+                capture_output=True,
+            )
+            allowed_signers = key_dir / "pre_mr_override_allowed_signers"
+            allowed_signers.write_text(
+                f"{override_mod.SIGNER_PRINCIPAL} {Path(f'{priv_key}.pub').read_text(encoding='utf-8').strip()}\n",
+                encoding="utf-8",
+            )
+            repo, base_sha, git_env = self._init_repo(root, feature_branch="feat/single-real")
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/develop", base_sha], check=True, capture_output=True)
+            repo_id = os.path.realpath(str(repo / ".git"))
+
+            with mock.patch.dict(
+                os.environ,
+                {"AGY_HARNESS_HOME": str(fake_home), "AUTOLOOP_STATE_ROOT": str(state_root)},
+            ), mock.patch.object(guard, "PRE_MR_OVERRIDE_ALLOWED_SIGNERS", allowed_signers):
+                # R3-1: Real autoloop single-mode PASS (no git_meta['repo_identity'], repo proven via pre-mr/single.argv.json)
+                # + legacy PASS lacking 6-tuple metadata must NEVER poison unclosed_fails!
+                css_sha = self._commit_file(repo, "styles/real.css", ".r{color:green}\n" * 40, git_env)
+                self._write_receipt(
+                    state_root, 1, head_sha=css_sha, merge_base_sha=base_sha,
+                    repo_identity="", source_branch="feat/single-real", verdict="PASS",
+                    effective_mode="single", model="gemini-4-neon-xhigh",
+                )
+                s_argv = state_root / "evidence" / "run-1" / "attempt-1" / "pre-mr" / "single.argv.json"
+                s_argv.parent.mkdir(parents=True, exist_ok=True)
+                s_argv.write_text(json.dumps(["agy", f"Project root: `{repo}`"]), encoding="utf-8")
+                # Legacy dual PASS without repo_identity or .exit files (run-2 on base_sha)
+                self._write_receipt(
+                    state_root, 2, head_sha=base_sha, merge_base_sha=base_sha,
+                    repo_identity="", source_branch="main", verdict="PASS",
+                    write_role_exits=False,
+                )
+                self.assertEqual(self._eval("git push origin feat/single-real", str(repo), policy_on)["decision"], "allow")
+                self.assertEqual(
+                    self._eval('glab mr create -s feat/single-real -b main -t "style: real" -d "ok"', str(repo), policy_on)["decision"],
+                    "allow",
+                )
+                st_v5 = json.loads((state_root / "approvals" / "pre_mr_delivery_state.json").read_text(encoding="utf-8"))
+                self.assertEqual(st_v5["schema"], "agy-pre-mr-delivery-state/v5")
+                self.assertEqual(st_v5["unclosed_fails"], {})
+
+                # R3-2: `+branch:branch` force-push refspec & `git@host:org/repo.git` SSH URL tokenize cleanly
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/force", "main"], check=True, capture_output=True)
+                force_sha = self._commit_file(repo, "src/main/java/Force.java", "public class Force {}\n", git_env)
+                self.assertEqual(self._eval("git push origin +feat/force:feat/force", str(repo), policy_on)["decision"], "deny")
+                self.assertEqual(self._eval("git push git@example.com:org/repo.git feat/force", str(repo), policy_on)["decision"], "deny")
+                self._write_receipt(
+                    state_root, 3, head_sha=force_sha, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/force", verdict="PASS",
+                )
+                self.assertEqual(self._eval("git push origin +feat/force:feat/force", str(repo), policy_on)["decision"], "allow")
+                self.assertEqual(self._eval("git push git@example.com:org/repo.git feat/force", str(repo), policy_on)["decision"], "allow")
+
+                # R3-3: `--dry-run --no-dry-run`, `--delete --no-delete`, `--dry-run --no-verify`, and `-c include.*/remote.*/push.*` blocked!
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/dirty", "main"], check=True, capture_output=True)
+                self._commit_file(repo, "src/main/java/Dirty.java", "public class Dirty {}\n", git_env)
+                for bad_push in (
+                    "git push --dry-run --no-dry-run origin feat/dirty:main",
+                    "git push --delete --no-delete origin feat/dirty:main",
+                    "git push --dry-run --no-verify origin feat/dirty",
+                    "git -c include.path=/tmp/evil.cfg push origin feat/dirty",
+                    "git -c includeIf.gitdir:/.path=/tmp/evil.cfg status",
+                    "git -c remote.origin.push=refs/heads/feat/dirty:refs/heads/main push origin",
+                    "git -c push.default=matching push origin",
+                ):
+                    self.assertEqual(self._eval(bad_push, str(repo), policy_on)["decision"], "deny", bad_push)
+                # Legitimate dry-run, delete, and read-only `-c core.quotepath=false status` remain allowed
+                self.assertEqual(self._eval("git push --dry-run origin feat/dirty", str(repo), policy_on)["decision"], "allow")
+                self.assertEqual(self._eval("git push --delete origin feat/old", str(repo), policy_on)["decision"], "allow")
+                self.assertEqual(self._eval("git -c core.quotepath=false status", str(repo), policy_on)["decision"], "allow")
+
+                # R3-4: GIT_CONFIG_* + alias smuggling, sh -c / eval env propagation, export tracking, and glab GIT_DIR hijack blocked!
+                dirty_other = root / "other_dirty"
+                dirty_other.mkdir()
+                subprocess.run(["git", "-C", str(dirty_other), "init", "-b", "main"], check=True, capture_output=True, env=git_env)
+                for env_bypass in (
+                    "GIT_CONFIG_PARAMETERS=\"'alias.p=push' 'core.hooksPath=/dev/null'\" git p origin HEAD:main",
+                    f'GIT_DIR={dirty_other}/.git sh -c "git push origin feat/force"',
+                    "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" bash -c \"git push origin feat/force\"",
+                    f"export GIT_DIR={dirty_other}/.git && git push origin feat/force",
+                    f"GIT_DIR={dirty_other}/.git; export GIT_DIR; git push origin feat/force",
+                    f'GIT_DIR={dirty_other}/.git glab mr create -s feat/force -b main -t "fix" -d "ok"',
+                    f'export GIT_DIR={dirty_other}/.git && glab mr create -s feat/force -b main -t "fix" -d "ok"',
+                ):
+                    self.assertEqual(self._eval(env_bypass, str(repo), policy_on)["decision"], "deny", env_bypass)
+                # Benign read-only GIT_DIR status and unrelated export remain allowed
+                self.assertEqual(self._eval(f"GIT_DIR={repo}/.git git status", str(repo), policy_on)["decision"], "allow")
+                self.assertEqual(self._eval("export FOO=bar && git push origin feat/force", str(repo), policy_on)["decision"], "allow")
+
+                # R3-5: `cd .git/hooks && ...`, `rm -rf .git/hooks`, `chmod -x .git/hooks`, `rm -rf ~/.gemini` blocked; read-only allowed!
+                hooks_dir = repo / ".git" / "hooks"
+                hooks_dir.mkdir(parents=True, exist_ok=True)
+                (hooks_dir / "pre-push").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                for hook_tamper in (
+                    f"cd {hooks_dir} && chmod -x pre-push",
+                    f"cd {hooks_dir} && printf '#!/bin/sh\\nexit 0\\n' > pre-push",
+                    f"cd {hooks_dir} && truncate -s 0 pre-push",
+                    f"rm -rf {hooks_dir}",
+                    f"mv {hooks_dir} {repo}/.git/hooks.bak",
+                    f"chmod -x {hooks_dir}",
+                    f"rm -rf {fake_home}/.gemini",
+                ):
+                    self.assertEqual(self._eval(hook_tamper, str(repo), policy_on)["decision"], "deny", hook_tamper)
+                for hook_ro in (
+                    f"ls {hooks_dir}",
+                    f"cat {hooks_dir}/pre-push",
+                    f"cd {hooks_dir} && cat pre-push",
+                    "git log --grep=pre-push -n 1",
+                    f"rm -rf {repo}/build",
+                ):
+                    self.assertEqual(self._eval(hook_ro, str(repo), policy_on)["decision"], "allow", hook_ro)
+
+                # R3-6: FAIL approved via Ed25519 and merged into origin/main MUST NOT poison subsequent fresh branches!
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/hotfix-fail", "main"], check=True, capture_output=True)
+                hf_sha = self._commit_file(repo, "src/main/java/Hotfix.java", "public class Hotfix {}\n", git_env)
+                self._write_receipt(
+                    state_root, 4, head_sha=hf_sha, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/hotfix-fail", verdict="FAIL",
+                )
+                self.assertEqual(self._eval("git push origin feat/hotfix-fail", str(repo), policy_on)["decision"], "deny")
+                override_mod.mint_signed_receipt(
+                    repo=repo, commit=hf_sha, target="main", action="delivery", reason="urgent hotfix merge",
+                    private_key=priv_key, require_passphrase=False, interactive_tty=False, approvals_dir=state_root / "approvals",
+                )
+                self.assertEqual(self._eval("git push origin feat/hotfix-fail", str(repo), policy_on)["decision"], "allow")
+                # Simulate merge into origin/main + fetch
+                subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", hf_sha], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "update-ref", "refs/heads/main", hf_sha], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/after-hotfix-doc", "main"], check=True, capture_output=True)
+                self._commit_file(repo, "docs/after.md", "# clean doc\n", git_env)
+                self.assertEqual(self._eval("git push origin feat/after-hotfix-doc", str(repo), policy_on)["decision"], "allow")
+                self.assertEqual(
+                    self._eval('glab mr create -s feat/after-hotfix-doc -b main -t "docs: after" -d "ok"', str(repo), policy_on)["decision"],
+                    "allow",
+                )
+
+                # R3-7: `git push origin HEAD` / `HEAD:` / `@` on integration branch `main` MUST be denied!
+                subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True)
+                self._commit_file(repo, "docs/direct_main.md", "# direct main doc\n", git_env)
+                for head_int_push in ("git push origin HEAD", "git push origin HEAD:", "git push origin @"):
+                    self.assertEqual(self._eval(head_int_push, str(repo), policy_on)["decision"], "deny", head_int_push)
+
+                # R3-8: Orphan branch (no common ancestor with integration refs) is symmetric between PreToolUse and native pre-push!
+                subprocess.run(["git", "-C", str(repo), "checkout", "--orphan", "gh-pages"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "rm", "-rf", "."], check=True, capture_output=True)
+                orphan_sha = self._commit_file(repo, "index.html", "<h1>docs</h1>\n", git_env)
+                self.assertEqual(self._eval("git push origin gh-pages", str(repo), policy_on)["decision"], "allow")
+                ok_orph, _ = pre_push_mod.check_pre_push_updates(
+                    str(repo), "origin", [("refs/heads/gh-pages", orphan_sha, "refs/heads/gh-pages", "0" * 40)],
+                    hg_mod=guard, policy=policy_on,
+                )
+                self.assertTrue(ok_orph)
+
+                # R3-9: Multi-target FAIL requires ALL target approvals; cross-target FAIL approval NEVER skips Step 4 for main!
+                state_mt = root / "state_multi_tgt"
+                state_mt.mkdir()
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/multi-tgt", "origin/main"], check=True, capture_output=True)
+                mt_sha = self._commit_file(repo, "src/main/java/Multi.java", "public class Multi {}\n", git_env)
+                with mock.patch.dict(os.environ, {"AUTOLOOP_STATE_ROOT": str(state_mt)}):
+                    # Cross-target: FAIL only on develop, delivering toward main -> approving develop alone MUST NOT bypass main Step 4!
+                    self._write_receipt(
+                        state_mt, 10, head_sha=mt_sha, merge_base_sha=base_sha,
+                        requested_base_ref="origin/develop", repo_identity=repo_id, source_branch="feat/multi-tgt", verdict="FAIL",
+                    )
+                    override_mod.mint_signed_receipt(
+                        repo=repo, commit=mt_sha, target="develop", action="delivery", reason="approve develop fail",
+                        private_key=priv_key, require_passphrase=False, interactive_tty=False, approvals_dir=state_mt / "approvals",
+                    )
+                    self.assertEqual(self._eval("git push origin feat/multi-tgt", str(repo), policy_on)["decision"], "deny")
+                    # Audit must NOT have partially consumed develop receipt on denied push!
+                    audit_mt = [
+                        json.loads(ln)
+                        for ln in (state_mt / "approvals" / "pre_mr_override_audit.jsonl").read_text(encoding="utf-8").splitlines()
+                        if json.loads(ln).get("event") == "used"
+                    ]
+                    self.assertEqual(audit_mt, [])
+                    # Also add FAIL on main -> missing main approval denies; once main is also approved, push succeeds cleanly!
+                    self._write_receipt(
+                        state_mt, 11, head_sha=mt_sha, merge_base_sha=hf_sha,
+                        requested_base_ref="origin/main", repo_identity=repo_id, source_branch="feat/multi-tgt", verdict="FAIL",
+                    )
+                    self.assertEqual(self._eval("git push origin feat/multi-tgt", str(repo), policy_on)["decision"], "deny")
+                    override_mod.mint_signed_receipt(
+                        repo=repo, commit=mt_sha, target="main", action="delivery", reason="approve main fail",
+                        private_key=priv_key, require_passphrase=False, interactive_tty=False, approvals_dir=state_mt / "approvals",
+                    )
+                    self.assertEqual(self._eval("git push origin feat/multi-tgt", str(repo), policy_on)["decision"], "allow")
 
     def test_pure_docs_exempt_but_skill_markdown_and_renames_require_pre_mr_receipt(self):
         policy_on = {"pre_mr_receipt_gate": {"enabled": True, "default_base_ref": "origin/main"}}
