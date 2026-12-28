@@ -975,6 +975,11 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                 if i + 1 < len(seg) and seg[i + 1][0] == "WORD":
                     nxt = seg[i + 1][1]
                     seg_words.append(nxt)
+                    if ("`" in nxt or "$(" in nxt) and (
+                        cd_tainted
+                        or _token_targets_protected_assets(nxt, state_real, runtime_real, protected_dirs, keys_root, cur_dir)
+                    ):
+                        return _deny(deny_msg)
                     is_fd_dup = tok.endswith((">&", "<&")) and (nxt == "-" or nxt.isdigit())
                     if ">" in tok and not is_fd_dup:
                         if (
@@ -986,7 +991,7 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                 i += 1
                 continue
             seg_words.append(tok)
-            if "`" in tok and (
+            if ("`" in tok or "$(" in tok) and (
                 cd_tainted
                 or _token_targets_protected_assets(tok, state_real, runtime_real, protected_dirs, keys_root, cur_dir)
             ):
@@ -1333,6 +1338,7 @@ DELIVERY_TEXT_HINT_RE = re.compile(
 _REDIR_OPS_3 = ("<<<", "&>>", "<<-")
 _REDIR_OPS_2 = ("&>", ">>", "<<", "<>", ">&", "<&", ">|")
 _REDIR_OPS_1 = (">", "<")
+_REDIR_VAR_FD_RE = re.compile(r"^\{[A-Za-z_][A-Za-z0-9_]*\}$")
 _SEP_OPS_2 = ("&&", "||", "|&", ";;")
 _SEP_OPS_1 = (";", "|", "&", "(", ")", "\n")
 
@@ -1432,18 +1438,14 @@ def _lex_shell_tokens(command: str) -> list[tuple[str, str]] | None:
             redir_op = ch
         if redir_op:
             fd_prefix = ""
-            if (
-                has_word
-                and not word_quoted
-                and not redir_op.startswith("&")
-                and buf
-                and "".join(buf).isdigit()
-            ):
-                fd_prefix = "".join(buf)
-                buf.clear()
-                has_word = False
-                word_quoted = False
-            else:
+            if has_word and not word_quoted and not redir_op.startswith("&") and buf:
+                cand_fd = "".join(buf)
+                if cand_fd.isdigit() or _REDIR_VAR_FD_RE.fullmatch(cand_fd) is not None:
+                    fd_prefix = cand_fd
+                    buf.clear()
+                    has_word = False
+                    word_quoted = False
+            if has_word:
                 _flush_word()
             tokens.append(("REDIR", fd_prefix + redir_op))
             i += len(redir_op)
@@ -1468,33 +1470,41 @@ def _lex_shell_tokens(command: str) -> list[tuple[str, str]] | None:
     return tokens
 
 
-def _split_shell_segments_whitespace(command: str) -> list[list[str]]:
+def _split_shell_segments_with_redirs(command: str) -> list[tuple[list[str], list[tuple[str, str]]]]:
     lexed = _lex_shell_tokens(command)
     if lexed is None:
         return []
-    segments: list[list[str]] = []
-    current: list[str] = []
+    segments: list[tuple[list[str], list[tuple[str, str]]]] = []
+    cur_words: list[str] = []
+    cur_redirs: list[tuple[str, str]] = []
     i = 0
     n = len(lexed)
     while i < n:
         kind, tok = lexed[i]
         if kind == "SEP":
-            if current:
-                segments.append(current)
-                current = []
+            if cur_words or cur_redirs:
+                segments.append((cur_words, cur_redirs))
+                cur_words = []
+                cur_redirs = []
             i += 1
             continue
         if kind == "REDIR":
             if i + 1 < n and lexed[i + 1][0] == "WORD":
+                cur_redirs.append((tok, lexed[i + 1][1]))
                 i += 2
             else:
+                cur_redirs.append((tok, ""))
                 i += 1
             continue
-        current.append(tok)
+        cur_words.append(tok)
         i += 1
-    if current:
-        segments.append(current)
+    if cur_words or cur_redirs:
+        segments.append((cur_words, cur_redirs))
     return segments
+
+
+def _split_shell_segments_whitespace(command: str) -> list[list[str]]:
+    return [words for words, _ in _split_shell_segments_with_redirs(command) if words]
 
 
 def _sanitized_git_env() -> dict[str, str]:
@@ -2512,6 +2522,7 @@ def _close_unclosed_fail_entry(
     fail_entry: dict[str, Any],
     *,
     closed_by_run: int,
+    closed_by_attempt: int = 1,
     closed_by_sha: str,
     closed_by_branch: str,
 ) -> None:
@@ -2537,10 +2548,12 @@ def _close_unclosed_fail_entry(
             "target_branch": _normalize_branch_ref(str(fail_entry.get("target_branch") or "")),
             "run_num": int(fail_entry.get("run_num", -1)),
             "run": str(fail_entry.get("run") or fail_entry.get("run_num", "")),
+            "attempt": int(fail_entry.get("attempt", 1)),
             "head_sha": str(fail_entry.get("head_sha") or ""),
             "merge_base_sha": str(fail_entry.get("merge_base_sha") or ""),
             "reason": str(fail_entry.get("reason") or ""),
             "closed_by_run": int(closed_by_run),
+            "closed_by_attempt": int(closed_by_attempt),
             "closed_by_sha": closed_by_sha,
             "closed_by_branch": closed_by_branch or "<detached>",
             "closed_at": int(time.time()),
@@ -2555,7 +2568,7 @@ def _close_unclosed_fail_entry(
             os.close(lock_fd)
 
 
-def _find_pre_mr_receipt_verdict(
+def _find_pre_mr_receipt_verdict_with_attempt(
     *,
     source_sha: str,
     target_branch: str,
@@ -2566,16 +2579,20 @@ def _find_pre_mr_receipt_verdict(
     repo_identity: str = "",
     source_branch: str = "",
     runs_desc: list[tuple[int, Path, dict[str, Any], dict[str, Any], Path]] | None = None,
-) -> tuple[bool, str, int]:
+) -> tuple[bool, str, int, int]:
     _, runtime_real, _ = _autoloop_protected_roots()
     ev_root = runtime_real / "evidence"
     if not ev_root.is_dir():
-        return False, "no autoloop evidence directory found (official pre-mr has not been executed)", -1
+        return False, "no autoloop evidence directory found (official pre-mr has not been executed)", -1, 0
 
     loaded = runs_desc if runs_desc is not None else _load_recent_evidence_runs(ev_root)
     first_head_issue = ""
     norm_tgt = _normalize_branch_ref(target_branch)
     for run_num, run_dir, receipt, git_meta, _att_dir in loaded:
+        try:
+            rec_attempt = max(1, int(receipt.get("attempt") or 1))
+        except (TypeError, ValueError):
+            rec_attempt = 1
         ok, diag = _validate_pre_mr_receipt_candidate(
             run_dir,
             receipt,
@@ -2590,18 +2607,44 @@ def _find_pre_mr_receipt_verdict(
             source_branch=source_branch,
         )
         if ok:
-            return True, diag, run_num
+            return True, diag, run_num, rec_attempt
         if diag:
             if not first_head_issue:
                 first_head_issue = diag
             if isinstance(receipt.get("pre_mr_execution"), dict) and (
                 not norm_tgt or _normalize_branch_ref(str(git_meta.get("requested_base_ref") or "")) == norm_tgt
             ):
-                return False, first_head_issue, run_num
+                return False, first_head_issue, run_num, rec_attempt
 
     if first_head_issue:
-        return False, first_head_issue, -1
-    return False, f"no verified official pre-mr PASS receipt matches HEAD ({source_sha[:9]})", -1
+        return False, first_head_issue, -1, 0
+    return False, f"no verified official pre-mr PASS receipt matches HEAD ({source_sha[:9]})", -1, 0
+
+
+def _find_pre_mr_receipt_verdict(
+    *,
+    source_sha: str,
+    target_branch: str,
+    expected_merge_base: str,
+    has_high_risk: bool,
+    cfg: dict[str, Any],
+    home: Path | None = None,
+    repo_identity: str = "",
+    source_branch: str = "",
+    runs_desc: list[tuple[int, Path, dict[str, Any], dict[str, Any], Path]] | None = None,
+) -> tuple[bool, str, int]:
+    ok, diag, run_num, _attempt = _find_pre_mr_receipt_verdict_with_attempt(
+        source_sha=source_sha,
+        target_branch=target_branch,
+        expected_merge_base=expected_merge_base,
+        has_high_risk=has_high_risk,
+        cfg=cfg,
+        home=home,
+        repo_identity=repo_identity,
+        source_branch=source_branch,
+        runs_desc=runs_desc,
+    )
+    return ok, diag, run_num
 
 
 def _is_commit_merged_into_target(
@@ -3039,9 +3082,10 @@ def _evaluate_delivery_gate(
     norm_src_br = _normalize_branch_ref(source_branch)
     for unclosed in matching_fails:
         fail_run_num = int(unclosed.get("run_num", -1))
+        fail_attempt = int(unclosed.get("attempt", 1))
         eff_tgt = _normalize_branch_ref(str(unclosed.get("target_branch") or "")) or norm_tgt
         eff_mb = _resolve_target_merge_base(repo_cwd, eff_tgt, source_sha) if eff_tgt else expected_merge_base
-        ok_newer, _diag_newer, pass_run_num = _find_pre_mr_receipt_verdict(
+        ok_newer, _diag_newer, pass_run_num, pass_attempt = _find_pre_mr_receipt_verdict_with_attempt(
             source_sha=source_sha,
             target_branch=eff_tgt,
             expected_merge_base=eff_mb,
@@ -3052,7 +3096,7 @@ def _evaluate_delivery_gate(
             source_branch=norm_src_br,
             runs_desc=runs_desc,
         )
-        if ok_newer and pass_run_num > fail_run_num:
+        if ok_newer and (pass_run_num, pass_attempt) > (fail_run_num, fail_attempt):
             fail_br = _normalize_branch_ref(str(unclosed.get("source_branch") or ""))
             fail_sha = str(unclosed.get("head_sha") or "").strip()
             if source_sha == fail_sha or (norm_src_br and fail_br and fail_br != "<detached>" and norm_src_br == fail_br):
@@ -3060,6 +3104,7 @@ def _evaluate_delivery_gate(
                     runtime_real,
                     unclosed,
                     closed_by_run=pass_run_num,
+                    closed_by_attempt=pass_attempt,
                     closed_by_sha=source_sha,
                     closed_by_branch=norm_src_br,
                 )
@@ -4203,8 +4248,8 @@ def check_shell_command(
         r for r in (policy.get("blocked_commands") or []) if isinstance(r, dict) and r.get("enabled", True) is not False
     ]
 
-    segments = _split_shell_segments_whitespace(cmd_text)
-    if not segments and pm_cfg and _text_looks_like_delivery(cmd_text):
+    seg_entries = _split_shell_segments_with_redirs(cmd_text)
+    if not seg_entries and pm_cfg and _text_looks_like_delivery(cmd_text):
         return _deny(
             "Blocked by harness-guard: unparseable shell quoting around delivery command (fail-closed); "
             "invoke `git push` or `glab mr` directly without nested quoting."
@@ -4217,7 +4262,25 @@ def check_shell_command(
     )
     shell_env: dict[str, str] = dict(_inherited_env or {})
 
-    for seg in segments:
+    for seg, seg_redirs in seg_entries:
+        for _rop, rtgt in seg_redirs:
+            if (
+                rtgt
+                and ("`" in rtgt or "$(" in rtgt)
+                and _text_looks_like_delivery(rtgt)
+                and (pm_cfg or "pre_mr_override" in rtgt)
+            ):
+                return _deny(
+                    "Blocked by harness-guard: command substitution inside redirection target around delivery/override command is prohibited (fail-closed)."
+                )
+        if not seg:
+            continue
+        here_strings = [rtgt for rop, rtgt in seg_redirs if rop.endswith("<<<") and rtgt]
+        non_devnull_inputs = [
+            rtgt
+            for rop, rtgt in seg_redirs
+            if rop.endswith(("<", "<<", "<<-")) and not rop.endswith("<<<") and rtgt and rtgt != "/dev/null"
+        ]
         env_vars, exe, rest, chdir_targets = _unwrap_command(seg)
         exe_low_init = Path(exe).name.lower() if exe else None
         if _update_tracked_shell_env(exe_low_init, rest, env_vars, shell_env):
@@ -4256,8 +4319,10 @@ def check_shell_command(
             inner = _extract_shell_c_payload(rest)
             if inner is not None:
                 if _depth >= 4:
-                    if _text_looks_like_delivery(inner):
-                        return _deny("Blocked by harness-guard: nested shell wrapper around delivery command is prohibited (fail-closed).")
+                    if _text_looks_like_delivery(inner) or any(
+                        k in inner.upper() for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG")
+                    ):
+                        return _deny("Blocked by harness-guard: nested shell wrapper around delivery/git-env command is prohibited (fail-closed).")
                 else:
                     sub_verdict = check_shell_command(
                         {"CommandLine": inner},
@@ -4268,7 +4333,24 @@ def check_shell_command(
                     )
                     if sub_verdict.get("decision") == "deny":
                         return sub_verdict
-            elif pm_cfg and _text_looks_like_delivery(" ".join(rest)):
+            for hs_payload in here_strings:
+                if _depth >= 4:
+                    if _text_looks_like_delivery(hs_payload) or any(
+                        k in hs_payload.upper() for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG")
+                    ):
+                        return _deny("Blocked by harness-guard: nested shell here-string wrapper around delivery/git-env command is prohibited (fail-closed).")
+                else:
+                    sub_verdict = check_shell_command(
+                        {"CommandLine": hs_payload},
+                        cur_cwd_str,
+                        policy,
+                        _depth=_depth + 1,
+                        _inherited_env=eff_env,
+                    )
+                    if sub_verdict.get("decision") == "deny":
+                        return sub_verdict
+            script_inputs = " ".join([*(rest if inner is None else []), *non_devnull_inputs]).strip()
+            if script_inputs and _text_looks_like_delivery(script_inputs) and (pm_cfg or "pre_mr_override" in script_inputs):
                 return _deny("Blocked by harness-guard: shell script wrapper around delivery command is prohibited (fail-closed).")
 
         if exe_low == "eval":
@@ -4297,14 +4379,22 @@ def check_shell_command(
                     shell_env.clear()
                     shell_env.update(eval_out_env)
 
-        if exe_low == "xargs" and _text_looks_like_delivery(" ".join(rest)):
-            if pm_cfg or "pre_mr_override.py" in " ".join(rest):
+        if exe_low == "xargs":
+            xargs_payload = " ".join([*rest, *here_strings, *non_devnull_inputs])
+            if _text_looks_like_delivery(xargs_payload) and (pm_cfg or "pre_mr_override" in xargs_payload):
                 return _deny("Blocked by harness-guard: indirect delivery or override call via `xargs` is prohibited (fail-closed).")
 
-        if (PYTHON_EXE_RE.match(exe_low) or exe_low in ("perl", "ruby", "node")) and any(f in rest for f in ("-c", "-e")):
-            joined_rest = " ".join(rest)
-            if _text_looks_like_delivery(joined_rest) and (pm_cfg or "pre_mr_override" in joined_rest):
-                return _deny("Blocked by harness-guard: inline interpreter delivery or override call (`-c`/`-e`) is prohibited (fail-closed).")
+        if PYTHON_EXE_RE.match(exe_low) or exe_low in ("perl", "ruby", "node"):
+            has_inline_code = any(f in rest for f in ("-c", "-e", "-")) or any(
+                t.startswith(("-c", "-e")) and len(t) > 2 for t in rest
+            )
+            stdin_payload = " ".join([*here_strings, *non_devnull_inputs])
+            if has_inline_code:
+                joined_all = " ".join([*rest, *here_strings, *non_devnull_inputs])
+                if _text_looks_like_delivery(joined_all) and (pm_cfg or "pre_mr_override" in joined_all):
+                    return _deny("Blocked by harness-guard: inline interpreter delivery or override call (`-c`/`-e`) is prohibited (fail-closed).")
+            elif stdin_payload and _text_looks_like_delivery(stdin_payload) and (pm_cfg or "pre_mr_override" in stdin_payload):
+                return _deny("Blocked by harness-guard: interpreter stdin delivery or override call (`<<<`/`<`) is prohibited (fail-closed).")
 
         if exe_low == "glab" and pm_cfg:
             try:

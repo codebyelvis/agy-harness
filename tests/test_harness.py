@@ -3031,6 +3031,181 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
                 # Empty `eval --` without taint stays allowed!
                 self.assertEqual(self._eval("eval -- && git push origin feat/clean", str(repo), policy_full)["decision"], "allow")
 
+    def test_r6_remediation_run329_herestring_cmdsub_varfd_and_attempt_step1(self):
+        """Regression suite for run-329 findings: <<< here-string, redir cmdsub, {varname}> FD, and Step 1 (run, attempt) parity."""
+        policy_on = {
+            "pre_mr_receipt_gate": {
+                "enabled": True,
+                "default_base_ref": "origin/main",
+                "integration_refs": ["origin/main"],
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            key_dir = fake_home / ".gemini" / "harness" / "keys"
+            key_dir.mkdir(parents=True, mode=0o700)
+            state_root = root / "state_runtime"
+            state_root.mkdir()
+            repo, base_sha, git_env = self._init_repo(root, feature_branch="feat/clean")
+            repo_id = os.path.realpath(str(repo / ".git"))
+            hooks_dir = repo / ".git" / "hooks"
+            hooks_dir.mkdir(parents=True, exist_ok=True)
+            (hooks_dir / "pre-push").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+            clean_sha = self._commit_file(repo, "src/main/java/CleanR6.java", "public class CleanR6 {}\n", git_env)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/dirty", "main"], check=True, capture_output=True)
+            self._commit_file(repo, "src/main/java/DirtyR6.java", "public class DirtyR6 {}\n", git_env)
+            subprocess.run(["git", "-C", str(repo), "checkout", "feat/clean"], check=True, capture_output=True)
+
+            with mock.patch.dict(
+                os.environ,
+                {"AGY_HARNESS_HOME": str(fake_home), "AUTOLOOP_STATE_ROOT": str(state_root)},
+            ):
+                self._write_receipt(
+                    state_root, 1, head_sha=clean_sha, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/clean", verdict="PASS",
+                )
+
+                # R6-1 (P1): Here-string (`<<<`) and stdin redirections into shell wrappers, xargs, and script interpreters MUST be checked!
+                nested_5 = (
+                    "bash <<< 'bash <<< \"bash <<< \\'bash <<< \\\\\\\"bash <<< git push --no-verify origin feat/dirty:main\\\\\\\"\\'\"'"
+                )
+                for hs_deny in (
+                    'bash <<< "git push --no-verify origin feat/dirty:main"',
+                    'zsh <<< \'glab mr create -s feat/dirty -b main -t "fix" -d "ok"\'',
+                    f'bash <<< "python3 {REPO_ROOT / "scripts" / "pre_mr_override.py"} issue --repo {repo} --commit {clean_sha} --target main --reason x"',
+                    '<<< "git push --no-verify origin feat/dirty:main" bash',
+                    'bash 2>/dev/null <<< "git push origin feat/dirty"',
+                    'bash <<< "GIT_CONFIG_PARAMETERS=\\"\'alias.p=push\'\\" git p origin HEAD:main"',
+                    'bash <<< "git config core.hooksPath /dev/null"',
+                    f'bash <<< "rm -rf {fake_home}/.gemini"',
+                    'xargs -I{} sh -c {} <<< "git push --no-verify origin feat/dirty:main"',
+                    'xargs git <<< "push --no-verify origin feat/dirty:main"',
+                    'python3 -c \'import sys; exec(sys.stdin.read())\' <<< \'import subprocess; subprocess.run(["git", "push", "origin", "feat/dirty"])\'',
+                    'python3 <<< \'import subprocess; subprocess.run(["git", "push", "origin", "feat/dirty"])\'',
+                    nested_5,
+                ):
+                    self.assertEqual(self._eval(hs_deny, str(repo), policy_on)["decision"], "deny", hs_deny)
+
+                # Depth >= 4 direct here-string check fails closed cleanly
+                self.assertEqual(
+                    guard.check_shell_command(
+                        {"CommandLine": 'bash <<< "git push origin feat/dirty"'},
+                        str(repo),
+                        policy_on,
+                        _depth=4,
+                    )["decision"],
+                    "deny",
+                )
+
+                # Legitimate positive cases MUST remain ALLOWED!
+                for hs_allow in (
+                    'bash <<< "echo ok"',
+                    'sh</dev/null -c "git push origin feat/clean"',
+                    "git push origin feat/clean >/dev/null 2>&1",
+                    f"python3 {REPO_ROOT / 'scripts' / 'pre_mr_override.py'} list",
+                    f"python3</dev/null {REPO_ROOT / 'scripts' / 'pre_mr_override.py'} list",
+                ):
+                    self.assertEqual(self._eval(hs_allow, str(repo), policy_on)["decision"], "allow", hs_allow)
+
+                # R6-2 (P1): Command substitution (`...` and $(...)) inside `<` / `<<<` redirection targets MUST be denied!
+                for cmdsub_deny in (
+                    f'cat < "`rm -f {hooks_dir}/pre-push`"',
+                    f'cat <<< "`rm -f {state_root}/approvals/pre_mr_delivery_state.json`"',
+                    f'cat < "$(rm -f {hooks_dir}/pre-push)"',
+                    f'cd {hooks_dir} && cat < "`rm -f pre-push`"',
+                    'cat < "$(git push --no-verify origin feat/dirty:main)"',
+                    '> "$(git push --no-verify origin feat/dirty:main)"',
+                ):
+                    self.assertEqual(self._eval(cmdsub_deny, str(repo), policy_on)["decision"], "deny", cmdsub_deny)
+                # Read-only input redirection and fd-dup remain ALLOWED!
+                self.assertEqual(self._eval(f"cat < {hooks_dir}/pre-push", str(repo), policy_on)["decision"], "allow")
+                self.assertEqual(self._eval(f"cd {hooks_dir} && cat pre-push 2>&1", str(repo), policy_on)["decision"], "allow")
+
+                # R6-3 (P2): Bash 4.1+/Zsh `{varname}>` named FD prefixes MUST be stripped cleanly while preserving quoted/brace words!
+                for varfd_deny in (
+                    "{fd}>/dev/null git push --no-verify origin feat/dirty:main",
+                    '{fd}</dev/null glab mr create -s feat/dirty -b main -t "fix" -d "ok"',
+                    f"{{fd}}>/dev/null rm -rf {fake_home}/.gemini",
+                ):
+                    self.assertEqual(self._eval(varfd_deny, str(repo), policy_on)["decision"], "deny", varfd_deny)
+                self.assertEqual(guard._split_shell_segments_whitespace('echo "{fd}">/dev/null'), [["echo", "{fd}"]])
+                self.assertEqual(guard._split_shell_segments_whitespace("echo {fd} >/dev/null"), [["echo", "{fd}"]])
+                self.assertEqual(guard._split_shell_segments_whitespace("echo {a,b}>/tmp/out"), [["echo", "{a,b}"]])
+                self.assertEqual(guard._split_shell_segments_whitespace("git show HEAD@{0}>/tmp/out"), [["git", "show", "HEAD@{0}"]])
+
+                # R6-4 (P2 advisory): Same-run `attempt-1` FAIL -> `git commit --amend` -> `attempt-2` PASS_DUAL closes cleanly in Step 1!
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/amend-att", "main"], check=True, capture_output=True)
+                sha_1 = self._commit_file(repo, "src/main/java/AmendAtt.java", "public class AmendAtt { int v = 1; }\n", git_env)
+                self._write_receipt(
+                    state_root, 200, head_sha=sha_1, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/amend-att", verdict="FAIL",
+                )
+                # Trigger delivery check once so run-200 attempt-1 FAIL persists into unclosed_fails
+                self.assertEqual(self._eval("git push origin feat/amend-att", str(repo), policy_on)["decision"], "deny")
+                # Amend commit -> sha_2 is NOT a descendant of sha_1
+                (repo / "src/main/java/AmendAtt.java").write_text("public class AmendAtt { int v = 2; }\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "src/main/java/AmendAtt.java"], check=True, capture_output=True, env=git_env)
+                subprocess.run(["git", "-C", str(repo), "commit", "--amend", "-m", "amend fix"], check=True, capture_output=True, env=git_env)
+                sha_2 = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+                self.assertNotEqual(sha_1, sha_2)
+
+                # Same run-200 retries as attempt-2 and achieves 6-tuple PASS_DUAL on sha_2
+                att2 = state_root / "evidence" / "run-200" / "attempt-2"
+                (att2 / "pre-mr").mkdir(parents=True, exist_ok=True)
+                (att2 / "git.meta.json").write_text(
+                    json.dumps({
+                        "base_status": "resolved",
+                        "requested_base_ref": "origin/main",
+                        "merge_base_sha": base_sha,
+                        "head_sha": sha_2,
+                        "working_dirty": False,
+                        "truncated": False,
+                        "repo_identity": repo_id,
+                        "source_branch": "feat/amend-att",
+                    }),
+                    encoding="utf-8",
+                )
+                for role in ("reviewer_a", "reviewer_b", "arbiter"):
+                    (att2 / "pre-mr" / f"{role}.exit").write_text("0\n", encoding="utf-8")
+                (state_root / "evidence" / "run-200" / "receipt.json").write_text(
+                    json.dumps({
+                        "run": "200",
+                        "attempt": 2,
+                        "verdict": "PASS",
+                        "verify_exit_code": 0,
+                        "reviewer_readonly_verified": True,
+                        "veto_errors": [],
+                        "pre_mr_execution": {
+                            "effective_mode": "dual-arbiter",
+                            "reason": "amend_attempt2",
+                            "coverage_summary": {
+                                "reviewer_a": {"ok": True},
+                                "reviewer_b": {"ok": True},
+                                "arbiter": {"ok": True, "blocking_count": 0, "unresolved_high_severity_count": 0},
+                            },
+                            "role_models": {
+                                "reviewer_a": {"configured": "gemini-4-neon-xhigh", "effective": "gemini-4-neon-xhigh"},
+                                "reviewer_b": {"configured": "claude-sonnet-5-5", "effective": "claude-sonnet-5-5"},
+                                "arbiter": {"configured": "gemini-4-neon-xhigh", "effective": "gemini-4-neon-xhigh"},
+                            },
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                # Step 1 now compares (200, 2) > (200, 1) -> closes unclosed FAIL & allows sha_2!
+                self.assertEqual(self._eval("git push origin feat/amend-att", str(repo), policy_on)["decision"], "allow")
+                st_after = json.loads((state_root / "approvals" / "pre_mr_delivery_state.json").read_text(encoding="utf-8"))
+                fkey_200 = f"{repo_id}::feat/amend-att::main::200"
+                self.assertIn(fkey_200, st_after["closed_fails"])
+                self.assertEqual(st_after["closed_fails"][fkey_200]["attempt"], 1)
+                self.assertEqual(st_after["closed_fails"][fkey_200]["closed_by_attempt"], 2)
+                # Reverting to sha_1 STILL re-exposes the closed FAIL and denies!
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/revert-sha1", sha_1], check=True, capture_output=True)
+                self.assertEqual(self._eval("git push origin feat/revert-sha1", str(repo), policy_on)["decision"], "deny")
+
     def test_pure_docs_exempt_but_skill_markdown_and_renames_require_pre_mr_receipt(self):
         policy_on = {"pre_mr_receipt_gate": {"enabled": True, "default_base_ref": "origin/main"}}
         with tempfile.TemporaryDirectory() as tmp:

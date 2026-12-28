@@ -315,6 +315,15 @@ Author: elvis
       "observed": "fixed: check_privacy.py PASS (0 findings across 39 files), check_harness.py --repo-check PASS (GEMINI.md=3164/3500 B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK), full unittest 30/30 OK (18.259s).",
       "outcome": "fixed",
       "ablation_ref": ""
+    },
+    {
+      "date": "2026-12-28",
+      "model": "gemini-4-carbon-high",
+      "change": "Remediated all 4 findings (2 P1 + 1 P2 + 1 advisory) from run-329 pre-mr R5: (1) added _split_shell_segments_with_redirs to preserve redirection payloads and enforced recursive here-string (<<<) and input-redirection inspection in check_shell_command for SHELL_EXEC_WRAPPERS, xargs, and script interpreters (incl. non-`-c` stdin & redirection command substitution); (2) extended _check_scope_locks_shell to inspect backtick and $(...) command substitution on all redirection targets and words while keeping read-only input redirections allowed; (3) extended _lex_shell_tokens FD prefix detection to cover Bash 4.1+/Zsh `{varname}>` named FDs without breaking quoted or brace-expansion words; (4) aligned Step 1 _evaluate_delivery_gate and _close_unclosed_fail_entry with (run_num, attempt) ordering via _find_pre_mr_receipt_verdict_with_attempt.",
+      "predicted": "check_privacy.py PASS (0 findings/39 files), check_harness.py --repo-check PASS, full unittest 31/31 OK, and official pre-mr R6 returns PASS with 0 blocking findings.",
+      "observed": "fixed: check_privacy.py PASS (0 findings across 39 files), check_harness.py --repo-check PASS (GEMINI.md=3164/3500 B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK), full unittest 31/31 OK (18.487s).",
+      "outcome": "fixed",
+      "ablation_ref": ""
     }
   ]
 }
