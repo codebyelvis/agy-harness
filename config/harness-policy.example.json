@@ -64,8 +64,14 @@
   "pre_mr_receipt_gate": {
     "enabled": false,
     "default_base_ref": "origin/main",
+    "integration_refs": ["origin/main", "origin/master", "origin/develop"],
+    "allow_env_bypass": false,
     "bypass_env": "HARNESS_ALLOW_NO_PRE_MR",
     "tiny_churn_limit": 30,
+    "churn_review_limit": 600,
+    "business_file_limit": 6,
+    "require_heterogeneous_models": true,
+    "require_six_tuple": true,
     "pure_doc_exts": [".md", ".txt", ".rst"],
     "pure_doc_prefixes": ["docs/", "ops/", ".gitlab/", ".github/"],
     "non_doc_prefixes": ["skills/", "prompts/"],
@@ -87,7 +93,7 @@
       "scripts/"
     ],
     "high_risk_exts": [".java", ".py", ".sql", ".ts", ".tsx", ".js", ".jsx", ".kt", ".swift"],
-    "low_tier_model_pattern": "(?:^|[-_/:])(carbon|flash|lite|mini|haiku)(?:$|[-_/:])",
+    "low_tier_model_pattern": "(?:^|[-_/:])(carbon|flash|lite|mini|haiku|helium|hydrogen)(?:$|[-_/:])",
     "integration_branch_pattern": "^(?:main|master|develop|dev|release/.*|feature/\\d+\\.\\d+(?:\\.\\d+)?)$"
   }
 }

@@ -44,6 +44,10 @@ Author: elvis
   - 架构攻坚、状态机反例与 MR 终审（`pre_mr`）：推荐 `gemini-4-neon:xhigh` 驱动双路独立盲审 + 中立对抗 Arbiter（配合 8 项条件猎杀透镜与全仓调用方符号预索引，支持 `--pre-mr-mode auto|dual|single`）；
   - 跨家族限流兜底（`fallback`）：推荐 `claude-sonnet-5-5:high`；
   - 并行只读子代理探索 / 多源调研：`flash`（`Hydrogen`）。
+- **策略驱动全入口 L0 交付门禁（`harness-policy.json` -> `pre_mr_receipt_gate`）**：
+  - **6 元组正式收据 + v3 跨 HEAD FAIL 账本**：开启后覆盖 `git push` 全 refspec/wrapper、原生 `hooks/git-pre-push-guard.py` 与正式 `glab mr create / update --ready / api`，校验仓库/源分支/源 SHA/目标分支/merge-base/角色真实模型与退出码 `0`（禁低档/`helium`/`hydrogen` 与静默同构降级），并持久追踪未闭环 FAIL（防旧 SHA/异目标/兄弟分支消账及 revert/fork 重新暴露）；
+  - **已过双审 PASS 直通大单**：未过 `pre-mr` 时高风险、`biz_count >= 6` 或 `churn > 600` 强制先过正式双路 `pre-mr PASS`；**已通过 6 元组正式异构双路 `pre-mr PASS` 后不再按行数二次硬拦**（规模提示由 `contract_test_router.py` / `autoloop` 前置非阻塞预警承担）；
+  - **Ed25519 同提交交付链紧急审批（`scripts/pre_mr_override.py`）**：默认禁用环境变量绕过；确需跳过 `pre-mr` 时在人工交互终端 `init-key` / `issue`（默认 `--action delivery`、禁用 `ssh-agent`、TTL `1..900s`），同一不可变 `source_commit_sha` + 同目标分支 + ≤15 分钟内自动覆盖 `git push` → `glab mr create/ready` 整条交付链，换任何新 commit 或超时立即失效。
 - **`/autoloop` vs `/swarm` 选型分流指南**：
   - **单模块 / 常规需求（单窗口可完整承载）**：走 `/autoloop` 单写者闭环（约省 50% 总 Token、零工作区合并冲突；小改勿过度上 Swarm）。
   - **跨多模块大改造（单窗口易爆或串行过慢）**：走 AGY 原生 `/swarm`，由 Coordinator 按目录/模块切分互不重叠的 `workspace:"share"` Worker 并发推进，并固定搭配 1 名独立 `@verifier` 执行测试与 `agy-readonly-review` 终验。

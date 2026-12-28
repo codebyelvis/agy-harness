@@ -258,6 +258,41 @@ Author: elvis
 }
 ```
 
+### sim-policy-driven-full-delivery-gate-and-ed25519-chain: 策略驱动全入口交付门禁、已过双审大单直通与 Ed25519 同提交交付链收据
+
+```json
+{
+  "schema": "agy-sim/v1",
+  "id": "sim-policy-driven-full-delivery-gate-and-ed25519-chain",
+  "surface": "hooks/{harness-guard.py,git-pre-push-guard.py} + scripts/{pre_mr_override.py,install.py,check_harness.py} + config/harness-policy.example.json + tests/test_harness.py",
+  "status": "active",
+  "root_cause": "First-generation policy pre_mr_receipt_gate only covered glab mr without git push refspec/wrapper/native pre-push enforcement, cross-HEAD v3 FAIL ledger, 6-tuple heterogeneous verification, or cryptographic human overrides; meanwhile hard-blocking large churn even after formal dual pre-mr PASS and single-use push/MR receipts caused repetitive manual passphrase friction.",
+  "origin_anchor": "2026-12-28 AGY Harness delivery-gate hardening & Scheme A + commit-SHA delivery-chain refinement",
+  "retirement_basis": "",
+  "reopen_condition": "",
+  "attempts": [
+    {
+      "date": "2026-12-28",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Ported full policy-driven delivery gate into agy-harness: 6-tuple heterogeneous pre-mr receipt validation, v3 cross-HEAD FAIL ledger with revert/fork re-exposure & strict 3-state ancestry + GIT_DIR sanitization, git push refspec/wrapper/native git-pre-push-guard.py enforcement, Scheme A direct pass-through after formal pre-mr PASS (no post-PASS churn hard block), and Ed25519 commit-SHA delivery-chain override CLI (scripts/pre_mr_override.py, default --action delivery covering push + MR create/ready within 15m TTL and invalidating immediately on any new commit/target/expiry/tamper).",
+      "predicted": "check_privacy.py (0 findings), check_harness.py --repo-check (GEMINI.md <= 3500 B), full unittest suite (24/24 OK incl. Scheme A pass-through, Ed25519 delivery chain, v3 FAIL ledger, and native pre-push), and official pre-mr dual review all pass cleanly.",
+      "observed": "fixed: check_privacy.py PASS (0 findings across 37 files), check_harness.py --repo-check PASS (GEMINI.md=3164/3500 B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK), and full unittest 24/24 OK (10.937s, incl. isolated install, Scheme A pass-through, Ed25519 delivery-chain, v3 FAIL ledger, and native git-pre-push-guard).",
+      "outcome": "fixed",
+      "ablation_ref": ""
+    },
+    {
+      "date": "2026-12-28",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Remediated all 6 blocking findings (4 P1 + 2 P2) from official dual pre-mr R1 (run-313): (1) decoupled immutable historical run classification (_evaluate_historical_pre_mr_run) from live merge-base/models.json policy & upgraded delivery ledger to v4 with self-healing migration so merged PASS and valid low-risk single-mode PASS never flip to UNCLOSED_FAIL; (2) refined _git_is_ancestor_strict rc=128 handling to return False for pruned/GC'd historical commits in healthy non-shallow repos while failing closed on shallow clones, missing descendant commits, and timeouts; (3) added symmetric shell-side tamper protection for keys/, hooks/pre-push, hooks/git-pre-push-guard.py, and mutating git config core.hooksPath while preserving read-only inspection; (4) removed premature continue in check_shell_command git/sh/eval branches so blocked_commands and required_build_tools always apply; (5) narrowed Ed25519 override accepted_actions to frozenset({'delivery', override_action}) so single-stage receipts cannot escalate across stages; (6) blocked --git-dir/--work-tree, inline GIT_DIR/GIT_WORK_TREE/GIT_CONFIG_*, and -c alias.* repo/config overrides on git push. Added comprehensive regression suite test_r2_remediation_all_six_review_findings.",
+      "predicted": "check_privacy.py PASS (0 findings/37 files), check_harness.py --repo-check PASS, full unittest 25/25 OK, and official dual pre-mr R2 returns PASS with 0 blocking findings.",
+      "observed": "fixed: check_privacy.py PASS (0 findings across 37 files), check_harness.py --repo-check PASS (GEMINI.md=3164/3500 B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK), full unittest 25/25 OK (9.657s); queued official dual pre-mr R2.",
+      "outcome": "fixed",
+      "ablation_ref": ""
+    }
+  ]
+}
+```
+
 ### sim-mr-quality-p0-gate-router-baseline: MR 交付质量 P0 三件套（策略驱动 L0 SHA 级收据门禁、契约测试路由与需求级周报基线）
 
 ```json

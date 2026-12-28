@@ -513,10 +513,12 @@ def check_repo(repo_root: Path) -> tuple[list[str], int]:
         "bin/agy-readonly-review",
         "hooks/readonly-review-guard.sh",
         "hooks/harness-guard.py",
+        "hooks/git-pre-push-guard.py",
         "scripts/install.py",
         "scripts/check_harness.py",
         "scripts/check_privacy.py",
         "scripts/ablation_bench.py",
+        "scripts/pre_mr_override.py",
     ):
         p = repo_root / exec_rel
         if not p.is_file():

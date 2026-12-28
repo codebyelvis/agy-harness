@@ -15,14 +15,44 @@ Deterministic, low-latency checks for boundaries native permissions.deny does no
 """
 from __future__ import annotations
 
+import fcntl
+import importlib.util
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
+
+
+class DeliveryGateInternalError(RuntimeError):
+    """Fail-closed exception raised when delivery gate verification encounters a runtime/ledger error."""
+
+
+_OVERRIDE_MOD_CACHE: dict[str, Any] = {}
+PRE_MR_OVERRIDE_ALLOWED_SIGNERS: Path | None = None
+PRE_MR_PRE_PUSH_GUARD_MARKER = "# AGY_HARNESS_PRE_PUSH_GUARD"
+_GIT_LOCAL_REPO_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+_GIT_INLINE_OVERRIDE_ENV_KEYS = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+})
 
 SCOPE_LOCKS_ALWAYS_MUTATE_EXES = frozenset({
     "rm", "unlink", "mv", "truncate", "chmod", "chown", "ln", "install",
@@ -535,12 +565,18 @@ def _parse_workbench_cfg(policy: dict[str, Any], home: Path) -> dict[str, Any] |
 
 def _check_single_write_path(resolved: Path, cwd: str, policy: dict[str, Any], home: Path) -> dict[str, str] | None:
     _, _, protected_dirs = _autoloop_protected_roots()
-    for pdir in protected_dirs:
+    keys_root = Path(os.path.realpath(str(home / ".gemini" / "harness" / "keys")))
+    for pdir in (*protected_dirs, keys_root):
         if resolved == pdir or pdir in resolved.parents:
             return _deny(
-                f"Blocked by harness-guard: direct modification of protected autoloop state ({resolved}) is prohibited; "
-                "use the governed `autoloop_ctl.py` workflow (`update-scope` / `record-approval`)."
+                f"Blocked by harness-guard: direct modification of protected autoloop/key state ({resolved}) is prohibited; "
+                "use governed `autoloop_ctl.py` for scope-locks/approvals and human-terminal `pre_mr_override.py` for keys."
             )
+    if resolved.name in ("pre-push", "git-pre-push-guard.py") and resolved.parent.name == "hooks":
+        return _deny(
+            f"Blocked by harness-guard: direct modification of Git pre-push gate asset ({resolved}) is prohibited; "
+            "maintain Git pre-push hooks from a human terminal."
+        )
 
     wb_cfg = _parse_workbench_cfg(policy, home)
     if wb_cfg and _is_workbench_distill_target(resolved, wb_cfg["wb_root_real"], wb_cfg["distill_prefixes"]):
@@ -654,8 +690,41 @@ def _is_safe_python_json_tool(rest: list[str]) -> bool:
     return len(pos_args) <= 1
 
 
+def _is_trusted_pre_mr_override_ro(rem: list[str], home: Path, base_dir: Path | None = None) -> bool:
+    """Allow read-only `pre_mr_override.py` subcommands (`list`/`audit`/`verify`/`--help`) on trusted script paths."""
+    if not rem:
+        return False
+    first = (rem[0] or "").strip().strip("\"'")
+    if not first or first.startswith("-"):
+        return False
+    expanded = _expand_path(first, home)
+    if not expanded.is_absolute():
+        if base_dir is None:
+            return False
+        expanded = base_dir / expanded
+    if expanded.name != "pre_mr_override.py":
+        return False
+    resolved = Path(os.path.realpath(str(expanded)))
+    if resolved.name != "pre_mr_override.py":
+        return False
+    for tmp_root in UNTRUSTED_TEMP_PREFIXES:
+        tmp_real = Path(os.path.realpath(str(tmp_root)))
+        if resolved == tmp_real or tmp_real in resolved.parents:
+            return False
+    trusted_candidates = (
+        Path(os.path.realpath(str(Path(__file__).resolve().parent.parent / "scripts" / "pre_mr_override.py"))),
+        Path(os.path.realpath(str(home / ".gemini" / "harness" / "scripts" / "pre_mr_override.py"))),
+    )
+    if resolved not in trusted_candidates:
+        return False
+    sub_args = rem[1:]
+    if any(t in ("issue", "init-key") for t in sub_args):
+        return False
+    return any(t in ("list", "audit", "verify", "-h", "--help") for t in sub_args)
+
+
 def _is_safe_python_scope_cmd(rest: list[str], home: Path | None = None, base_dir: Path | None = None) -> bool:
-    """Default-deny allowlist: only known safe flags + trusted `autoloop_ctl.py` or read-only `-m json.tool <infile>`."""
+    """Default-deny allowlist: only known safe flags + trusted `autoloop_ctl.py` / read-only `pre_mr_override.py` / `-m json.tool`."""
     idx = 0
     while idx < len(rest) and rest[idx] in SAFE_PYTHON_FLAGS:
         idx += 1
@@ -664,10 +733,13 @@ def _is_safe_python_scope_cmd(rest: list[str], home: Path | None = None, base_di
         return False
     if _is_safe_python_json_tool(rem):
         return True
+    eff_home = home or _resolve_home()
+    if _is_trusted_pre_mr_override_ro(rem, eff_home, base_dir):
+        return True
     first = rem[0]
     if first.startswith("-"):
         return False
-    return _is_trusted_autoloop_ctl(first, home or _resolve_home(), base_dir)
+    return _is_trusted_autoloop_ctl(first, eff_home, base_dir)
 
 
 def _extract_destructive_operands(exe_name: str, rest: list[str]) -> list[str]:
@@ -744,22 +816,87 @@ def _extract_mv_destinations(rest: list[str]) -> list[str]:
     return [pos_args[-1]] if len(pos_args) >= 2 else []
 
 
+def _is_protected_hook_file(candidate: Path) -> bool:
+    return candidate.name in ("pre-push", "git-pre-push-guard.py") and candidate.parent.name == "hooks"
+
+
+def _path_hits_protected_assets(
+    candidate: Path,
+    state_real: Path,
+    runtime_real: Path,
+    protected_dirs: tuple[Path, ...],
+    keys_root: Path,
+) -> bool:
+    if _path_hits_protected_autoloop(candidate, state_real, runtime_real, protected_dirs):
+        return True
+    if candidate == keys_root or keys_root in candidate.parents:
+        return True
+    return _is_protected_hook_file(candidate)
+
+
+def _token_targets_protected_assets(
+    tok: str,
+    state_real: Path,
+    runtime_real: Path,
+    protected_dirs: tuple[Path, ...],
+    keys_root: Path,
+    base_dir: Path | None = None,
+) -> bool:
+    if _token_targets_protected_autoloop(tok, state_real, runtime_real, protected_dirs, base_dir):
+        return True
+    if not tok:
+        return False
+    home = _resolve_home()
+    expanded_tok = _expand_known_shell_env(tok, home, runtime_real)
+    cleaned = expanded_tok.strip("\"'")
+    norm = cleaned.replace("\\", "/")
+    if any(
+        m in norm
+        for m in (
+            "pre_mr_override_allowed_signers",
+            "pre_mr_override_ed25519",
+            ".gemini/harness/keys",
+            "hooks/pre-push",
+            "git-pre-push-guard.py",
+            str(keys_root),
+        )
+    ):
+        return True
+    probe = re.sub(r"/\*+$", "", cleaned)
+    if probe and "$" not in probe and not any(ch in probe for ch in ("*", "?", "[")):
+        expanded = _expand_path(probe, home)
+        if not expanded.is_absolute() and base_dir is not None:
+            expanded = base_dir / expanded
+        if expanded.is_absolute():
+            p = Path(os.path.realpath(str(expanded)))
+            if _path_hits_protected_assets(p, state_real, runtime_real, protected_dirs, keys_root):
+                return True
+    return False
+
+
 def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | None:
     home = _resolve_home()
     state_real, runtime_real, protected_dirs = _autoloop_protected_roots()
+    keys_root = Path(os.path.realpath(str(home / ".gemini" / "harness" / "keys")))
     cur_dir: Path | None = None
     old_dir: Path | None = None
     dir_stack: list[Path] = []
     cwd_in_protected = False
     if cwd and cwd.strip():
         cur_dir = Path(os.path.realpath(str(_expand_path(cwd, home))))
-        cwd_in_protected = _path_hits_protected_autoloop(cur_dir, state_real, runtime_real, protected_dirs)
+        cwd_in_protected = _path_hits_protected_assets(cur_dir, state_real, runtime_real, protected_dirs, keys_root)
     markers = (
         "scope-locks",
         "approvals",
         "_derived_registry",
         "AUTOLOOP_STATE_ROOT",
         "governed-cli-autoloop",
+        ".gemini/harness/keys",
+        "pre_mr_override_allowed_signers",
+        "pre_mr_override_ed25519",
+        "hooks/pre-push",
+        "git-pre-push-guard.py",
+        str(keys_root),
         str(state_real),
         str(runtime_real),
         *(str(d) for d in protected_dirs),
@@ -769,8 +906,9 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
         return None
 
     deny_msg = (
-        "Blocked by harness-guard: direct shell tampering, relocation, or deletion of protected autoloop state "
-        "(`scope-locks/` or `approvals/`) is prohibited; use the governed `autoloop_ctl.py` workflow."
+        "Blocked by harness-guard: direct shell tampering, relocation, or deletion of protected gate assets "
+        "(`scope-locks/`, `approvals/`, `keys/`, or `hooks/pre-push`) is prohibited; "
+        "use `autoloop_ctl.py` for scope-locks/approvals and human-terminal `pre_mr_override.py` for keys."
     )
 
     lexer = shlex.shlex(cmd_text, posix=True, punctuation_chars=";|&()\n<>")
@@ -809,7 +947,8 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
         while i < len(seg):
             tok = seg[i]
             if "`" in tok and (
-                cd_tainted or _token_targets_protected_autoloop(tok, state_real, runtime_real, protected_dirs, cur_dir)
+                cd_tainted
+                or _token_targets_protected_assets(tok, state_real, runtime_real, protected_dirs, keys_root, cur_dir)
             ):
                 return _deny(deny_msg)
             if tok in REDIRECT_OPS:
@@ -817,7 +956,7 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                     nxt = seg[i + 1]
                     if (
                         cd_tainted and not _expand_path(nxt, home).is_absolute()
-                    ) or _token_targets_protected_autoloop(nxt, state_real, runtime_real, protected_dirs, cur_dir):
+                    ) or _token_targets_protected_assets(nxt, state_real, runtime_real, protected_dirs, keys_root, cur_dir):
                         return _deny(deny_msg)
                     i += 2
                     continue
@@ -828,7 +967,7 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                     nxt = seg[i + 1]
                     if (
                         cd_tainted and not _expand_path(nxt, home).is_absolute()
-                    ) or _token_targets_protected_autoloop(nxt, state_real, runtime_real, protected_dirs, cur_dir):
+                    ) or _token_targets_protected_assets(nxt, state_real, runtime_real, protected_dirs, keys_root, cur_dir):
                         return _deny(deny_msg)
                     i += 2
                     continue
@@ -845,12 +984,16 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                 seg_dir = resolved_d
         seg_cd_tainted = (
             cd_tainted
-            or (seg_dir is not None and _path_hits_protected_autoloop(seg_dir, state_real, runtime_real, protected_dirs))
-            or any(_token_targets_protected_autoloop(d, state_real, runtime_real, protected_dirs, cur_dir) for d in chdir_targets)
+            or (seg_dir is not None and _path_hits_protected_assets(seg_dir, state_real, runtime_real, protected_dirs, keys_root))
+            or any(
+                _token_targets_protected_assets(d, state_real, runtime_real, protected_dirs, keys_root, cur_dir)
+                for d in chdir_targets
+            )
         )
         all_seg_tokens = [*seg, *([raw_exe] if raw_exe else []), *rest]
         seg_touches = seg_cd_tainted or any(
-            _token_targets_protected_autoloop(t, state_real, runtime_real, protected_dirs, seg_dir) for t in all_seg_tokens
+            _token_targets_protected_assets(t, state_real, runtime_real, protected_dirs, keys_root, seg_dir)
+            for t in all_seg_tokens
         )
 
         if not raw_exe:
@@ -874,13 +1017,23 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                     old_dir = prev_dir
                 cur_dir = resolved_cd
                 cd_tainted = bool(
-                    _path_hits_protected_autoloop(resolved_cd, state_real, runtime_real, protected_dirs)
-                    or (target_dir and _token_targets_protected_autoloop(target_dir, state_real, runtime_real, protected_dirs, prev_dir))
+                    _path_hits_protected_assets(resolved_cd, state_real, runtime_real, protected_dirs, keys_root)
+                    or (
+                        target_dir
+                        and _token_targets_protected_assets(
+                            target_dir, state_real, runtime_real, protected_dirs, keys_root, prev_dir
+                        )
+                    )
                 )
             else:
                 cd_tainted = bool(
                     cd_tainted
-                    or (target_dir and _token_targets_protected_autoloop(target_dir, state_real, runtime_real, protected_dirs, prev_dir))
+                    or (
+                        target_dir
+                        and _token_targets_protected_assets(
+                            target_dir, state_real, runtime_real, protected_dirs, keys_root, prev_dir
+                        )
+                    )
                 )
             continue
 
@@ -898,21 +1051,28 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                         old_dir = prev_dir
                     cur_dir = resolved_cd
                     cd_tainted = bool(
-                        _path_hits_protected_autoloop(resolved_cd, state_real, runtime_real, protected_dirs)
-                        or _token_targets_protected_autoloop(target_dir, state_real, runtime_real, protected_dirs, prev_dir)
+                        _path_hits_protected_assets(resolved_cd, state_real, runtime_real, protected_dirs, keys_root)
+                        or _token_targets_protected_assets(
+                            target_dir, state_real, runtime_real, protected_dirs, keys_root, prev_dir
+                        )
                     )
                 else:
                     if resolved_cd is not None and suppress_cd:
                         dir_stack.append(resolved_cd)
                     cd_tainted = bool(
                         cd_tainted
-                        or _token_targets_protected_autoloop(target_dir, state_real, runtime_real, protected_dirs, prev_dir)
+                        or _token_targets_protected_assets(
+                            target_dir, state_real, runtime_real, protected_dirs, keys_root, prev_dir
+                        )
                     )
             elif rot_arg:
                 if not suppress_cd:
                     cd_tainted = bool(
                         cd_tainted
-                        or any(_path_hits_protected_autoloop(p, state_real, runtime_real, protected_dirs) for p in dir_stack)
+                        or any(
+                            _path_hits_protected_assets(p, state_real, runtime_real, protected_dirs, keys_root)
+                            for p in dir_stack
+                        )
                     )
             elif not suppress_cd and dir_stack:
                 top = dir_stack.pop()
@@ -920,7 +1080,7 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                     dir_stack.append(prev_dir)
                     old_dir = prev_dir
                 cur_dir = top
-                cd_tainted = _path_hits_protected_autoloop(top, state_real, runtime_real, protected_dirs)
+                cd_tainted = _path_hits_protected_assets(top, state_real, runtime_real, protected_dirs, keys_root)
             continue
 
         if exe_name == "popd":
@@ -930,7 +1090,10 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                 if not suppress_cd:
                     cd_tainted = bool(
                         cd_tainted
-                        or any(_path_hits_protected_autoloop(p, state_real, runtime_real, protected_dirs) for p in dir_stack)
+                        or any(
+                            _path_hits_protected_assets(p, state_real, runtime_real, protected_dirs, keys_root)
+                            for p in dir_stack
+                        )
                     )
             elif dir_stack:
                 popped = dir_stack.pop()
@@ -938,7 +1101,7 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                     if cur_dir is not None:
                         old_dir = cur_dir
                     cur_dir = popped
-                    cd_tainted = _path_hits_protected_autoloop(popped, state_real, runtime_real, protected_dirs)
+                    cd_tainted = _path_hits_protected_assets(popped, state_real, runtime_real, protected_dirs, keys_root)
             continue
 
         if exe_name in AUTOLOOP_ANCESTOR_MUTATE_EXES:
@@ -946,24 +1109,25 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                 resolved_op = _resolve_shell_path(operand, seg_dir, home, runtime_real)
                 if resolved_op is not None and (
                     _path_is_autoloop_ancestor(resolved_op, state_real, runtime_real)
-                    or _path_hits_protected_autoloop(resolved_op, state_real, runtime_real, protected_dirs)
+                    or resolved_op in (keys_root, keys_root.parent)
+                    or _path_hits_protected_assets(resolved_op, state_real, runtime_real, protected_dirs, keys_root)
                 ):
                     return _deny(deny_msg)
             if exe_name == "mv":
                 for dest_op in _extract_mv_destinations(rest):
                     resolved_dest = _resolve_shell_path(dest_op, seg_dir, home, runtime_real)
-                    if resolved_dest is not None and _path_hits_protected_autoloop(
-                        resolved_dest, state_real, runtime_real, protected_dirs
+                    if resolved_dest is not None and _path_hits_protected_assets(
+                        resolved_dest, state_real, runtime_real, protected_dirs, keys_root
                     ):
                         return _deny(deny_msg)
 
         if exe_name == "cp":
             def _cp_dest_is_locked(dest: str) -> bool:
-                if _token_targets_protected_autoloop(dest, state_real, runtime_real, protected_dirs, seg_dir):
+                if _token_targets_protected_assets(dest, state_real, runtime_real, protected_dirs, keys_root, seg_dir):
                     return True
                 resolved_dest = _resolve_shell_path(dest, seg_dir, home, runtime_real)
-                if resolved_dest is not None and _path_hits_protected_autoloop(
-                    resolved_dest, state_real, runtime_real, protected_dirs
+                if resolved_dest is not None and _path_hits_protected_assets(
+                    resolved_dest, state_real, runtime_real, protected_dirs, keys_root
                 ):
                     return True
                 return seg_cd_tainted and not _expand_path(_expand_known_shell_env(dest, home, runtime_real), home).is_absolute()
@@ -1009,7 +1173,7 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                 return _deny(deny_msg)
             if seg_touches or any(
                 (rp := _resolve_shell_path(p, seg_dir, home, runtime_real)) is not None
-                and _path_hits_protected_autoloop(rp, state_real, runtime_real, protected_dirs)
+                and _path_hits_protected_assets(rp, state_real, runtime_real, protected_dirs, keys_root)
                 for p in pos_args
             ):
                 pipe_tainted = True
@@ -1110,8 +1274,9 @@ def _arg_matches_required_flag(arg: str, flag: str) -> bool:
     return False
 
 
-DEFAULT_PRE_MR_LOW_TIER_MODEL_RE = r"(?:^|[-_/:])(carbon|flash|lite|mini|haiku)(?:$|[-_/:])"
+DEFAULT_PRE_MR_LOW_TIER_MODEL_RE = r"(?:^|[-_/:])(carbon|flash|lite|mini|haiku|helium|hydrogen)(?:$|[-_/:])"
 DEFAULT_PRE_MR_INTEGRATION_BRANCH_RE = r"^(?:main|master|develop|dev|release/.*|feature/\d+\.\d+(?:\.\d+)?)$"
+DEFAULT_PRE_MR_INTEGRATION_REFS = ("origin/main", "origin/master", "origin/develop")
 DEFAULT_PRE_MR_PURE_DOC_EXTS = (".md", ".txt", ".rst")
 DEFAULT_PRE_MR_PURE_DOC_PREFIXES = ("docs/", "ops/", ".gitlab/", ".github/")
 DEFAULT_PRE_MR_NON_DOC_PREFIXES = ("skills/", "prompts/")
@@ -1133,8 +1298,17 @@ DEFAULT_PRE_MR_HIGH_RISK_TOKENS = (
     "scripts/",
 )
 DEFAULT_PRE_MR_HIGH_RISK_EXTS = (".java", ".py", ".sql", ".ts", ".tsx", ".js", ".jsx", ".kt", ".swift")
-PRE_MR_MAX_RUNS_SCAN = 200
+DEFAULT_PRE_MR_CHURN_REVIEW_LIMIT = 600
+DEFAULT_PRE_MR_BIZ_FILE_LIMIT = 6
 GLAB_API_MR_CREATE_PATH_RE = re.compile(r"/merge_requests(?:[?#].*)?$", re.IGNORECASE)
+_ARGV_PROJECT_ROOT_RE = re.compile(r"(?:项目根目录|Project\s+root)[：:]\s*`([^`\n]+)`", re.IGNORECASE)
+SHELL_EXEC_WRAPPERS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+DELIVERY_TEXT_HINT_RE = re.compile(
+    r"(?:\bgit\b.*\bpush\b|\bglab\b.*\b(?:mr|merge_requests)\b|\bmerge_requests\b|"
+    r"\bpre_mr_override\.py\b|\bpre_mr_overrides\b|\bpre_mr_delivery_state\b|"
+    r"\bpre_mr_override_allowed_signers\b|\bpre_mr_override_ed25519\b|\bpre-push\b|\bgit-pre-push-guard\b)",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _split_shell_segments_whitespace(command: str) -> list[list[str]]:
@@ -1160,17 +1334,73 @@ def _split_shell_segments_whitespace(command: str) -> list[list[str]]:
     return segments
 
 
+def _sanitized_git_env() -> dict[str, str]:
+    """Return process env with Git hook-injected repo vars stripped so `git -C <repo>` never leaks."""
+    env = dict(os.environ)
+    for var in _GIT_LOCAL_REPO_ENV_VARS:
+        env.pop(var, None)
+    return env
+
+
 def _run_git_short(repo_cwd: str, git_args: list[str], timeout: float = 2.0) -> tuple[int, str]:
     try:
         proc = subprocess.run(
             ["git", "-C", repo_cwd, *git_args],
             capture_output=True,
             text=True,
+            env=_sanitized_git_env(),
             timeout=timeout,
         )
         return proc.returncode, (proc.stdout or "").strip()
     except (OSError, subprocess.SubprocessError):
         return 1, ""
+
+
+def _git_is_ancestor_strict(
+    repo_cwd: str,
+    ancestor_sha: str,
+    descendant_sha: str,
+    *,
+    timeout: float = 5.0,
+) -> bool:
+    """Strict 3-state ancestry check: rc=0 -> True, clean rc=1 -> False, any error/timeout -> fail-closed."""
+    anc = (ancestor_sha or "").strip()
+    desc = (descendant_sha or "").strip()
+    if not anc or not desc:
+        raise DeliveryGateInternalError(
+            f"Ancestry check missing commit SHA (fail-closed): ancestor={anc!r}, descendant={desc!r}"
+        )
+    if anc == desc:
+        return True
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_cwd, "merge-base", "--is-ancestor", anc, desc],
+            capture_output=True,
+            text=True,
+            env=_sanitized_git_env(),
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeliveryGateInternalError(
+            f"Git ancestry check failed ({anc[:9]}..{desc[:9]}, fail-closed): {type(exc).__name__}: {exc}"
+        ) from exc
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    if proc.returncode == 128:
+        # Distinguish pruned/GC'd historical ancestor commit in a healthy non-shallow repo
+        # from shallow clone, corrupt repo, or missing descendant commit (fail-closed!).
+        rc_sh, sh_out = _run_git_short(repo_cwd, ["rev-parse", "--is-shallow-repository"], timeout=timeout)
+        rc_desc, _ = _run_git_short(repo_cwd, ["cat-file", "-e", f"{desc}^{{commit}}"], timeout=timeout)
+        rc_anc, _ = _run_git_short(repo_cwd, ["cat-file", "-e", f"{anc}^{{commit}}"], timeout=timeout)
+        if rc_sh == 0 and sh_out.strip().lower() == "false" and rc_desc == 0 and rc_anc != 0:
+            return False
+    err_detail = (proc.stderr or proc.stdout or "").strip()
+    raise DeliveryGateInternalError(
+        f"Git ancestry check returned unexpected exit {proc.returncode} ({anc[:9]}..{desc[:9]}, fail-closed)"
+        + (f": {err_detail[:160]}" if err_detail else "")
+    )
 
 
 def _normalize_branch_ref(ref: str) -> str:
@@ -1195,10 +1425,24 @@ def _parse_pre_mr_gate_cfg(policy: dict[str, Any]) -> dict[str, Any] | None:
         int_re = re.compile(int_pat, re.IGNORECASE)
     except re.error:
         int_re = re.compile(DEFAULT_PRE_MR_INTEGRATION_BRANCH_RE, re.IGNORECASE)
+    raw_int_refs = raw.get("integration_refs")
+    if isinstance(raw_int_refs, list) and raw_int_refs:
+        int_refs = tuple(str(x).strip() for x in raw_int_refs if str(x).strip())
+    else:
+        int_refs = DEFAULT_PRE_MR_INTEGRATION_REFS
+    default_base = str(raw.get("default_base_ref") or "origin/main").strip() or "origin/main"
+    if default_base and default_base not in int_refs:
+        int_refs = (default_base, *int_refs)
     return {
-        "default_base_ref": str(raw.get("default_base_ref") or "origin/main").strip() or "origin/main",
+        "default_base_ref": default_base,
+        "integration_refs": int_refs,
+        "allow_env_bypass": bool(raw.get("allow_env_bypass", False)),
         "bypass_env": str(raw.get("bypass_env") or "HARNESS_ALLOW_NO_PRE_MR").strip() or "HARNESS_ALLOW_NO_PRE_MR",
         "tiny_churn_limit": int(raw.get("tiny_churn_limit", 30)),
+        "churn_review_limit": int(raw.get("churn_review_limit", DEFAULT_PRE_MR_CHURN_REVIEW_LIMIT)),
+        "business_file_limit": int(raw.get("business_file_limit", DEFAULT_PRE_MR_BIZ_FILE_LIMIT)),
+        "require_heterogeneous_models": bool(raw.get("require_heterogeneous_models", True)),
+        "require_six_tuple": bool(raw.get("require_six_tuple", True)),
         "pure_doc_exts": frozenset(str(x).lower() for x in (raw.get("pure_doc_exts") or DEFAULT_PRE_MR_PURE_DOC_EXTS)),
         "pure_doc_prefixes": tuple(str(x).lower() for x in (raw.get("pure_doc_prefixes") or DEFAULT_PRE_MR_PURE_DOC_PREFIXES)),
         "non_doc_prefixes": tuple(str(x).lower() for x in (raw.get("non_doc_prefixes") or DEFAULT_PRE_MR_NON_DOC_PREFIXES)),
@@ -1228,14 +1472,73 @@ def _is_pre_mr_high_risk_path(path: str, cfg: dict[str, Any]) -> bool:
     return any(tok in norm for tok in cfg["high_risk_tokens"])
 
 
-def _is_pre_mr_exempt_diff(changed_files: list[str], total_churn: int, cfg: dict[str, Any]) -> bool:
+def _is_business_file(path: str, cfg: dict[str, Any]) -> bool:
+    if _is_pure_non_exec_doc(path, cfg):
+        return False
+    norm = path.strip().replace("\\", "/").lstrip("./")
+    low = norm.lower()
+    padded = f"/{low}"
+    fname = Path(low).name
+    if any(seg in padded for seg in ("/src/test/", "/tests/", "/test/", "/__tests__/")):
+        return False
+    if fname.startswith("test_") and fname.endswith(".py"):
+        return False
+    if fname.endswith(("test.java", "tests.java", ".test.ts", ".spec.ts", ".test.tsx", ".spec.tsx", ".test.js", ".spec.js")):
+        return False
+    return True
+
+
+def _is_pre_mr_exempt_diff(
+    changed_files: list[str],
+    total_churn: int,
+    cfg: dict[str, Any],
+    biz_count: int | None = None,
+) -> bool:
     if not changed_files:
         return False
     if all(_is_pure_non_exec_doc(p, cfg) for p in changed_files):
         return True
+    eff_biz = biz_count if biz_count is not None else sum(1 for p in changed_files if _is_business_file(p, cfg))
+    if eff_biz >= cfg["business_file_limit"]:
+        return False
     if total_churn <= cfg["tiny_churn_limit"] and not any(_is_pre_mr_high_risk_path(p, cfg) for p in changed_files):
         return True
     return False
+
+
+def _model_family(model_name: str) -> str:
+    low = (model_name or "").strip().lower()
+    if "/" in low:
+        low = low.split("/", 1)[1]
+    if ":" in low:
+        low = low.split(":", 1)[0]
+    if not low:
+        return ""
+    if "gemini" in low:
+        return "gemini"
+    if any(tok in low for tok in ("claude", "sonnet", "opus", "haiku")):
+        return "claude"
+    if any(tok in low for tok in ("gpt", "openai", "codex", "o1", "o3", "o4")):
+        return "openai"
+    return re.split(r"[-_/:]", low, maxsplit=1)[0]
+
+
+def _live_models_expect_heterogeneous(home: Path) -> bool:
+    raw_override = (os.environ.get("HARNESS_MODELS_JSON") or "").strip()
+    cfg_path = _expand_path(raw_override, home) if raw_override else (home / ".gemini" / "harness" / "config" / "models.json")
+    if not cfg_path.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    ra = str(cfg.get("pre_mr_reviewer_a") or "").strip()
+    rb = str(cfg.get("pre_mr_reviewer_b") or "").strip()
+    if not ra or not rb:
+        return False
+    return _model_family(ra) != _model_family(rb)
 
 
 def _extract_model_from_argv_file(argv_path: Path) -> str:
@@ -1255,24 +1558,159 @@ def _extract_model_from_argv_file(argv_path: Path) -> str:
     return ""
 
 
-def _extract_effective_role_models(pre_mr: dict[str, Any], attempt_dir: Path) -> dict[str, str]:
-    models: dict[str, str] = {}
+def _extract_role_model_records(
+    pre_mr: dict[str, Any],
+    attempt_dir: Path,
+    *,
+    allow_argv_fallback: bool = False,
+) -> dict[str, dict[str, Any]]:
+    records: dict[str, dict[str, Any]] = {}
     rm = pre_mr.get("role_models")
     if isinstance(rm, dict):
         for role, info in rm.items():
             if isinstance(info, dict):
                 eff = str(info.get("effective") or "").strip()
-                if eff:
-                    models[role] = eff
+                cfg_m = str(info.get("configured") or "").strip()
+                fb = bool(info.get("fallback_used"))
+                if eff or cfg_m:
+                    records[role] = {"effective": eff, "configured": cfg_m, "fallback_used": fb}
             elif isinstance(info, str) and info.strip():
-                models[role] = info.strip()
-    if not models:
+                records[role] = {"effective": info.strip(), "configured": info.strip(), "fallback_used": False}
+    if not records and allow_argv_fallback:
         pm_dir = attempt_dir / "pre-mr"
-        for role in ("reviewer_a", "reviewer_b", "arbiter"):
+        for role in ("reviewer_a", "reviewer_b", "arbiter", "single"):
             m = _extract_model_from_argv_file(pm_dir / f"{role}.argv.json")
             if m:
-                models[role] = m
-    return models
+                records[role] = {"effective": m, "configured": m, "fallback_used": False}
+    return records
+
+
+def _extract_effective_role_models(pre_mr: dict[str, Any], attempt_dir: Path) -> dict[str, str]:
+    return {
+        role: rec["effective"]
+        for role, rec in _extract_role_model_records(pre_mr, attempt_dir).items()
+        if rec.get("effective")
+    }
+
+
+def _role_exit_ok(attempt_dir: Path, role: str) -> bool:
+    exit_path = attempt_dir / "pre-mr" / f"{role}.exit"
+    if not exit_path.is_file():
+        return False
+    try:
+        return exit_path.read_text(encoding="utf-8").strip() == "0"
+    except OSError:
+        return False
+
+
+def _resolve_repo_identity(repo_cwd: str) -> str:
+    rc, common = _run_git_short(repo_cwd, ["rev-parse", "--git-common-dir"])
+    if rc != 0 or not common:
+        return ""
+    p = Path(common)
+    if not p.is_absolute():
+        p = Path(repo_cwd) / p
+    return os.path.realpath(str(p))
+
+
+def _extract_receipt_repo_identity(attempt_dir: Path, git_meta: dict[str, Any]) -> str:
+    direct = str(git_meta.get("repo_identity") or "").strip()
+    if direct:
+        return os.path.realpath(direct)
+    for rel in ("pre-mr/reviewer_a.argv.json", "pre-mr/arbiter.argv.json", "cli.argv.json"):
+        ap = attempt_dir / rel
+        if not ap.is_file():
+            continue
+        try:
+            txt = ap.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m = _ARGV_PROJECT_ROOT_RE.search(txt)
+        if m:
+            proj = m.group(1).strip()
+            if proj:
+                p = Path(proj)
+                if p.is_dir():
+                    resolved = _resolve_repo_identity(str(p))
+                    if resolved:
+                        return resolved
+                return os.path.realpath(proj)
+    return ""
+
+
+def _extract_receipt_source_branch(attempt_dir: Path, git_meta: dict[str, Any]) -> str:
+    raw = str(git_meta.get("source_branch") or "").strip()
+    if raw:
+        return _normalize_branch_ref(raw)
+    st_path = attempt_dir / "git.status.txt"
+    if not st_path.is_file():
+        return ""
+    try:
+        first_line = st_path.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return ""
+    if not first_line.startswith("## "):
+        return ""
+    body = first_line[3:].strip()
+    if body.startswith(("HEAD ", "No commits yet")):
+        return ""
+    branch = body.split("...", 1)[0].split(" ", 1)[0].strip()
+    return _normalize_branch_ref(branch)
+
+
+def _override_script_path(home: Path) -> Path:
+    sibling = Path(__file__).resolve().parent.parent / "scripts" / "pre_mr_override.py"
+    if sibling.is_file():
+        return sibling
+    return home / ".gemini" / "harness" / "scripts" / "pre_mr_override.py"
+
+
+def _load_override_module(home: Path):
+    script_path = _override_script_path(home)
+    cache_key = str(script_path.resolve()) if script_path.exists() else str(script_path)
+    if cache_key in _OVERRIDE_MOD_CACHE:
+        return _OVERRIDE_MOD_CACHE[cache_key]
+    if not script_path.is_file():
+        raise DeliveryGateInternalError(f"Missing override verifier script: {script_path}")
+    spec = importlib.util.spec_from_file_location("agy_pre_mr_override_mod", str(script_path))
+    if spec is None or spec.loader is None:
+        raise DeliveryGateInternalError(f"Cannot load override verifier script: {script_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _OVERRIDE_MOD_CACHE[cache_key] = mod
+    return mod
+
+
+def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(path))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _append_audit_0600(audit_path: Path, entry: dict[str, Any]) -> None:
+    audit_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(audit_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        fh.flush()
+
+
+def _parse_run_num(name: str) -> int:
+    m = re.match(r"^run-(\d+)$", name)
+    return int(m.group(1)) if m else -1
 
 
 def _validate_pre_mr_receipt_candidate(
@@ -1285,23 +1723,50 @@ def _validate_pre_mr_receipt_candidate(
     expected_merge_base: str,
     has_high_risk: bool,
     cfg: dict[str, Any],
+    home: Path | None = None,
+    repo_identity: str = "",
+    source_branch: str = "",
 ) -> tuple[bool, str]:
+    eff_home = home if home is not None else _resolve_home()
     run_id = str(receipt.get("run") or run_dir.name)
     if str(git_meta.get("head_sha") or "").strip() != source_sha:
         return False, ""
+    attempt = receipt.get("attempt") or 1
+    attempt_dir = run_dir / f"attempt-{attempt}"
+
+    if cfg.get("require_six_tuple", True):
+        if repo_identity:
+            rec_repo_id = _extract_receipt_repo_identity(attempt_dir, git_meta)
+            if not rec_repo_id:
+                return False, f"run-{run_id} lacks repo_identity proof (required for 6-tuple verification)"
+            if rec_repo_id != os.path.realpath(repo_identity):
+                return False, f"run-{run_id} belongs to a different repository (cross-repo reuse denied)"
+        if source_branch:
+            norm_src = _normalize_branch_ref(source_branch)
+            rec_src = _extract_receipt_source_branch(attempt_dir, git_meta)
+            if norm_src and norm_src != "<detached>":
+                if not rec_src:
+                    return False, f"run-{run_id} lacks source_branch proof (git.status.txt / source_branch)"
+                if rec_src != norm_src:
+                    return False, f"run-{run_id} source branch {rec_src!r} does not match {norm_src!r}"
+
     if git_meta.get("base_status") != "resolved":
         return False, f"run-{run_id} lacks a resolved base_ref (base_status={git_meta.get('base_status')!r})"
     if git_meta.get("working_dirty") is not False:
         return False, f"run-{run_id} audited a dirty workspace (working_dirty=true)"
     if git_meta.get("truncated") is not False:
         return False, f"run-{run_id} had a truncated diff (truncated=true)"
+    req_base = _normalize_branch_ref(str(git_meta.get("requested_base_ref") or ""))
     if target_branch:
-        req_base = _normalize_branch_ref(str(git_meta.get("requested_base_ref") or ""))
-        if req_base and req_base != _normalize_branch_ref(target_branch):
-            return False, f"run-{run_id} targeted {req_base!r}, which does not match {target_branch!r}"
+        norm_tgt = _normalize_branch_ref(target_branch)
+        if not req_base or req_base != norm_tgt:
+            return False, f"run-{run_id} targeted {req_base!r}, which does not match {norm_tgt!r}"
         rec_mb = str(git_meta.get("merge_base_sha") or "").strip()
-        if expected_merge_base and rec_mb and rec_mb != expected_merge_base:
-            return False, f"run-{run_id} merge-base ({rec_mb[:9]}) != current target merge-base ({expected_merge_base[:9]})"
+        if expected_merge_base and (not rec_mb or rec_mb != expected_merge_base):
+            return False, (
+                f"run-{run_id} merge-base ({rec_mb[:9] if rec_mb else 'empty'}) != "
+                f"current target merge-base ({expected_merge_base[:9]})"
+            )
 
     verdict = str(receipt.get("verdict") or "").strip().upper()
     if verdict != "PASS":
@@ -1318,6 +1783,8 @@ def _validate_pre_mr_receipt_candidate(
     if not isinstance(pre_mr, dict):
         return False, f"run-{run_id} was an iterative single-pass run (not official pre-mr)"
 
+    role_records = _extract_role_model_records(pre_mr, attempt_dir, allow_argv_fallback=False)
+
     eff_mode = str(pre_mr.get("effective_mode") or "").strip()
     reason = str(pre_mr.get("reason") or "").strip()
     if eff_mode == "dual-arbiter":
@@ -1331,6 +1798,32 @@ def _validate_pre_mr_receipt_candidate(
             and (cov.get("arbiter") or {}).get("unresolved_high_severity_count", 1) == 0
         ):
             return False, f"run-{run_id} dual-arbiter coverage or blocking count did not clear"
+        if cfg.get("require_six_tuple", True):
+            bad_exits = [r for r in ("reviewer_a", "reviewer_b", "arbiter") if not _role_exit_ok(attempt_dir, r)]
+            if bad_exits:
+                return False, f"run-{run_id} missing or non-zero role exit code ({', '.join(bad_exits)})"
+        missing_roles = [r for r in ("reviewer_a", "reviewer_b", "arbiter") if not (role_records.get(r) or {}).get("effective")]
+        if missing_roles:
+            return False, f"run-{run_id} missing effective role_models ({', '.join(missing_roles)}; argv substitution prohibited)"
+        for role in ("reviewer_a", "reviewer_b", "arbiter"):
+            model_name = role_records[role]["effective"]
+            if cfg["low_tier_re"].search(model_name):
+                return False, f"run-{run_id} role {role} downgraded to low-tier model {model_name!r}"
+        eff_a = role_records["reviewer_a"]["effective"]
+        eff_b = role_records["reviewer_b"]["effective"]
+        cfg_a = role_records["reviewer_a"].get("configured") or ""
+        cfg_b = role_records["reviewer_b"].get("configured") or ""
+        if cfg_a and cfg_b and _model_family(cfg_a) != _model_family(cfg_b) and _model_family(eff_a) == _model_family(eff_b):
+            return False, (
+                f"run-{run_id} silently degraded heterogeneous dual review to same-family models "
+                f"(configured {cfg_a} + {cfg_b}, effective {eff_a} + {eff_b})"
+            )
+        if cfg.get("require_heterogeneous_models", True) and _live_models_expect_heterogeneous(eff_home):
+            if _model_family(eff_a) == _model_family(eff_b):
+                return False, (
+                    f"run-{run_id} violated active cross-family heterogeneous review policy "
+                    f"(effective {eff_a} + {eff_b} share the same model family)"
+                )
     elif eff_mode == "single":
         if has_high_risk or not reason.startswith("low_risk"):
             return False, f"run-{run_id} ran single mode (reason={reason!r}); code/high-risk changes require dual-arbiter"
@@ -1338,33 +1831,29 @@ def _validate_pre_mr_receipt_candidate(
         single_cov = cov.get("single") if isinstance(cov.get("single"), dict) else cov
         if not isinstance(single_cov, dict) or single_cov.get("ok") is not True or single_cov.get("blocking_count", 0) != 0:
             return False, f"run-{run_id} single-mode coverage or blocking count failed"
+        if not any(rec.get("effective") for rec in role_records.values()):
+            return False, f"run-{run_id} single mode missing effective role_models evidence"
     else:
         return False, f"run-{run_id} has invalid pre-mr effective_mode={eff_mode!r}"
 
-    attempt = receipt.get("attempt") or 1
-    role_models = _extract_effective_role_models(pre_mr, run_dir / f"attempt-{attempt}")
-    for role, model_name in role_models.items():
-        if cfg["low_tier_re"].search(model_name):
+    for role, rec in role_records.items():
+        model_name = rec.get("effective") or ""
+        if model_name and cfg["low_tier_re"].search(model_name):
             return False, f"run-{run_id} role {role} downgraded to low-tier model {model_name!r}"
     return True, f"run-{run_id}"
 
 
-def _find_pre_mr_receipt_verdict(
+def _load_recent_evidence_runs(
+    ev_root: Path,
     *,
-    source_sha: str,
-    target_branch: str,
-    expected_merge_base: str,
-    has_high_risk: bool,
-    cfg: dict[str, Any],
-) -> tuple[bool, str]:
-    _, runtime_real, _ = _autoloop_protected_roots()
-    ev_root = runtime_real / "evidence"
+    after_run_num: int = -1,
+    max_runs: int | None = None,
+) -> list[tuple[int, Path, dict[str, Any], dict[str, Any], Path]]:
     if not ev_root.is_dir():
-        return False, "no autoloop evidence directory found (official pre-mr has not been executed)"
+        return []
 
     def _run_sort_key(p: Path) -> tuple[int, float]:
-        m = re.match(r"^run-(\d+)$", p.name)
-        num = int(m.group(1)) if m else -1
+        num = _parse_run_num(p.name)
         try:
             mt = p.stat().st_mtime
         except OSError:
@@ -1375,10 +1864,15 @@ def _find_pre_mr_receipt_verdict(
         (d for d in ev_root.iterdir() if d.is_dir() and d.name.startswith("run-")),
         key=_run_sort_key,
         reverse=True,
-    )[:PRE_MR_MAX_RUNS_SCAN]
+    )
+    if max_runs is not None:
+        run_dirs = run_dirs[:max_runs]
 
-    first_head_issue = ""
+    loaded: list[tuple[int, Path, dict[str, Any], dict[str, Any], Path]] = []
     for run_dir in run_dirs:
+        run_num = _parse_run_num(run_dir.name)
+        if after_run_num >= 0 and run_num >= 0 and run_num <= after_run_num:
+            continue
         rp = run_dir / "receipt.json"
         if not rp.is_file():
             continue
@@ -1389,7 +1883,8 @@ def _find_pre_mr_receipt_verdict(
         if not isinstance(receipt, dict):
             continue
         attempt = receipt.get("attempt") or 1
-        gm_path = run_dir / f"attempt-{attempt}" / "git.meta.json"
+        att_dir = run_dir / f"attempt-{attempt}"
+        gm_path = att_dir / "git.meta.json"
         if not gm_path.is_file():
             continue
         try:
@@ -1398,47 +1893,858 @@ def _find_pre_mr_receipt_verdict(
             continue
         if not isinstance(git_meta, dict):
             continue
+        if run_num < 0:
+            try:
+                run_num = int(str(receipt.get("run") or -1))
+            except ValueError:
+                run_num = -1
+        if after_run_num >= 0 and run_num <= after_run_num:
+            continue
+        loaded.append((run_num, run_dir, receipt, git_meta, att_dir))
+    return loaded
+
+
+def _resolve_target_merge_base(repo_cwd: str, target_branch: str, commit_sha: str) -> str:
+    norm_tgt = _normalize_branch_ref(target_branch)
+    if not norm_tgt or not commit_sha:
+        return ""
+    for cand in (f"origin/{norm_tgt}", norm_tgt):
+        rc_mb, mb = _run_git_short(repo_cwd, ["merge-base", cand, commit_sha], timeout=5.0)
+        if rc_mb == 0 and mb:
+            return mb
+    return ""
+
+
+def _evaluate_historical_pre_mr_run(
+    run_dir: Path,
+    receipt: dict[str, Any],
+    git_meta: dict[str, Any],
+    attempt_dir: Path,
+    *,
+    cfg: dict[str, Any],
+    repo_identity: str = "",
+) -> tuple[str, str]:
+    """Classify a historical official pre-mr run strictly from immutable runtime facts.
+
+    Returns `(status, diag)` where `status` is:
+      - `"PASS_DUAL"`: valid official dual-arbiter PASS (never invalidated by post-merge main drift or later models.json edits)
+      - `"PASS_SINGLE"`: valid low-risk single-mode PASS (never recorded as UNCLOSED_FAIL; live high-risk delivery still enforced in step 4)
+      - `"FAIL"`: genuine execution/review/coverage/downgrade failure to track in `unclosed_fails`
+    """
+    run_id = str(receipt.get("run") or run_dir.name)
+    if cfg.get("require_six_tuple", True) and repo_identity:
+        rec_repo_id = _extract_receipt_repo_identity(attempt_dir, git_meta)
+        if not rec_repo_id or rec_repo_id != os.path.realpath(repo_identity):
+            return "FAIL", f"run-{run_id} lacks matching repo_identity proof"
+    if git_meta.get("base_status") != "resolved":
+        return "FAIL", f"run-{run_id} lacks a resolved base_ref (base_status={git_meta.get('base_status')!r})"
+    if git_meta.get("working_dirty") is not False:
+        return "FAIL", f"run-{run_id} audited a dirty workspace (working_dirty=true)"
+    if git_meta.get("truncated") is not False:
+        return "FAIL", f"run-{run_id} had a truncated diff (truncated=true)"
+
+    verdict = str(receipt.get("verdict") or "").strip().upper()
+    if verdict != "PASS":
+        fk = receipt.get("failure_kind") or verdict or "FAIL"
+        return "FAIL", f"run-{run_id} verdict is {verdict or 'UNKNOWN'} ({fk})"
+    if receipt.get("verify_exit_code") != 0:
+        return "FAIL", f"run-{run_id} verify failed (exit={receipt.get('verify_exit_code')})"
+    if receipt.get("reviewer_readonly_verified") is not True:
+        return "FAIL", f"run-{run_id} failed readonly reviewer verification"
+    if receipt.get("veto_errors"):
+        return "FAIL", f"run-{run_id} has unresolved veto_errors"
+
+    pre_mr = receipt.get("pre_mr_execution")
+    if not isinstance(pre_mr, dict):
+        return "FAIL", f"run-{run_id} was not an official pre-mr run"
+
+    role_records = _extract_role_model_records(pre_mr, attempt_dir, allow_argv_fallback=False)
+    for role, rec in role_records.items():
+        model_name = rec.get("effective") or ""
+        if model_name and cfg["low_tier_re"].search(model_name):
+            return "FAIL", f"run-{run_id} role {role} downgraded to low-tier model {model_name!r}"
+
+    eff_mode = str(pre_mr.get("effective_mode") or "").strip()
+    reason = str(pre_mr.get("reason") or "").strip()
+    if eff_mode == "dual-arbiter":
+        cov = pre_mr.get("coverage_summary") or {}
+        if not (
+            isinstance(cov, dict)
+            and (cov.get("reviewer_a") or {}).get("ok") is True
+            and (cov.get("reviewer_b") or {}).get("ok") is True
+            and (cov.get("arbiter") or {}).get("ok") is True
+            and (cov.get("arbiter") or {}).get("blocking_count", 1) == 0
+            and (cov.get("arbiter") or {}).get("unresolved_high_severity_count", 1) == 0
+        ):
+            return "FAIL", f"run-{run_id} dual-arbiter coverage or blocking count did not clear"
+        if cfg.get("require_six_tuple", True):
+            bad_exits = [r for r in ("reviewer_a", "reviewer_b", "arbiter") if not _role_exit_ok(attempt_dir, r)]
+            if bad_exits:
+                return "FAIL", f"run-{run_id} missing or non-zero role exit code ({', '.join(bad_exits)})"
+        missing_roles = [r for r in ("reviewer_a", "reviewer_b", "arbiter") if not (role_records.get(r) or {}).get("effective")]
+        if missing_roles:
+            return "FAIL", f"run-{run_id} missing effective role_models ({', '.join(missing_roles)})"
+        eff_a = role_records["reviewer_a"]["effective"]
+        eff_b = role_records["reviewer_b"]["effective"]
+        cfg_a = role_records["reviewer_a"].get("configured") or ""
+        cfg_b = role_records["reviewer_b"].get("configured") or ""
+        if cfg_a and cfg_b and _model_family(cfg_a) != _model_family(cfg_b) and _model_family(eff_a) == _model_family(eff_b):
+            return "FAIL", f"run-{run_id} silently degraded heterogeneous dual review ({cfg_a} + {cfg_b} -> {eff_a} + {eff_b})"
+        return "PASS_DUAL", f"run-{run_id}"
+
+    if eff_mode == "single":
+        if not reason.startswith("low_risk"):
+            return "FAIL", f"run-{run_id} ran single mode without low_risk reason ({reason!r})"
+        cov = pre_mr.get("coverage_summary") or {}
+        single_cov = cov.get("single") if isinstance(cov.get("single"), dict) else cov
+        if not isinstance(single_cov, dict) or single_cov.get("ok") is not True or single_cov.get("blocking_count", 0) != 0:
+            return "FAIL", f"run-{run_id} single-mode coverage or blocking count failed"
+        if not any(rec.get("effective") for rec in role_records.values()):
+            return "FAIL", f"run-{run_id} single mode missing effective role_models evidence"
+        return "PASS_SINGLE", f"run-{run_id}"
+
+    return "FAIL", f"run-{run_id} has invalid pre-mr effective_mode={eff_mode!r}"
+
+
+def _read_delivery_state_locked(state_path: Path) -> tuple[dict[str, Any], bool]:
+    if not state_path.is_file():
+        return {
+            "schema": "agy-pre-mr-delivery-state/v4",
+            "last_scanned_run_num": 0,
+            "unclosed_fails": {},
+            "closed_fails": {},
+        }, True
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DeliveryGateInternalError(
+            f"Delivery state ledger {state_path} is corrupt ({exc}); fail-closed without silent reset."
+        ) from exc
+    if not isinstance(raw, dict):
+        raise DeliveryGateInternalError(f"Delivery state ledger {state_path} has invalid root type.")
+    schema = str(raw.get("schema") or "")
+    if (
+        schema == "agy-pre-mr-delivery-state/v4"
+        and isinstance(raw.get("unclosed_fails"), dict)
+        and isinstance(raw.get("closed_fails"), dict)
+    ):
+        raw.setdefault("last_scanned_run_num", 0)
+        return raw, False
+    if (
+        schema in ("agy-pre-mr-delivery-state/v2", "agy-pre-mr-delivery-state/v3")
+        and isinstance(raw.get("unclosed_fails"), dict)
+    ):
+        # Migrate to v4 and rebuild `unclosed_fails` idempotently from evidence to purge legacy pseudo-FAILs
+        # caused by post-merge merge-base drift or low-risk single-mode PASS runs, while preserving closed proofs.
+        existing_closed = raw.get("closed_fails") if isinstance(raw.get("closed_fails"), dict) else {}
+        return {
+            "schema": "agy-pre-mr-delivery-state/v4",
+            "last_scanned_run_num": 0,
+            "unclosed_fails": {},
+            "closed_fails": dict(existing_closed),
+        }, True
+    raise DeliveryGateInternalError(f"Unsupported delivery state schema in {state_path}: {schema!r}")
+
+
+def _reconcile_delivery_state_v3(
+    repo_cwd: str,
+    repo_identity: str,
+    runs_desc: list[tuple[int, Path, dict[str, Any], dict[str, Any], Path]],
+    runtime_real: Path,
+    cfg: dict[str, Any],
+    home: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    app_dir = runtime_real / "approvals"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = app_dir / ".pre_mr_gate.lock"
+    state_path = app_dir / "pre_mr_delivery_state.json"
+
+    commit_exists_cache: dict[str, bool] = {}
+
+    def _belongs_to_repo(att_dir: Path, git_meta: dict[str, Any]) -> bool:
+        rec_repo = _extract_receipt_repo_identity(att_dir, git_meta)
+        if rec_repo:
+            return rec_repo == os.path.realpath(repo_identity)
+        sha = str(git_meta.get("head_sha") or "").strip()
+        if not sha:
+            return False
+        if sha not in commit_exists_cache:
+            rc, _ = _run_git_short(repo_cwd, ["cat-file", "-e", f"{sha}^{{commit}}"])
+            commit_exists_cache[sha] = rc == 0
+        return commit_exists_cache[sha]
+
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        persisted, changed = _read_delivery_state_locked(state_path)
+        unclosed: dict[str, dict[str, Any]] = persisted["unclosed_fails"]
+        closed: dict[str, dict[str, Any]] = persisted["closed_fails"]
+        last_scanned = int(persisted.get("last_scanned_run_num") or 0)
+        max_seen = last_scanned
+
+        for run_num, run_dir, receipt, git_meta, att_dir in reversed(runs_desc):
+            if run_num > max_seen:
+                max_seen = run_num
+            if not isinstance(receipt.get("pre_mr_execution"), dict):
+                continue
+            if not _belongs_to_repo(att_dir, git_meta):
+                continue
+            rec_sha = str(git_meta.get("head_sha") or "").strip()
+            rec_target = _normalize_branch_ref(str(git_meta.get("requested_base_ref") or ""))
+            rec_branch = _extract_receipt_source_branch(att_dir, git_meta) or "<detached>"
+            rec_mb = str(git_meta.get("merge_base_sha") or "").strip()
+            hist_status, diag = _evaluate_historical_pre_mr_run(
+                run_dir,
+                receipt,
+                git_meta,
+                att_dir,
+                cfg=cfg,
+                repo_identity=repo_identity,
+            )
+            if hist_status == "PASS_SINGLE":
+                # Valid low-risk single-mode PASS must NEVER be recorded as UNCLOSED_FAIL
+                # (and never closes a prior high-risk FAIL on its own).
+                continue
+            if hist_status == "PASS_DUAL":
+                to_close: list[str] = []
+                for fkey, fentry in unclosed.items():
+                    if not isinstance(fentry, dict):
+                        continue
+                    if fentry.get("repo_identity") != repo_identity:
+                        continue
+                    if _normalize_branch_ref(str(fentry.get("target_branch") or "")) != rec_target:
+                        continue
+                    if int(fentry.get("run_num", -1)) >= run_num:
+                        continue
+                    fsha = str(fentry.get("head_sha") or "").strip()
+                    fbr = _normalize_branch_ref(str(fentry.get("source_branch") or ""))
+                    if not fsha:
+                        continue
+                    if rec_sha == fsha:
+                        to_close.append(fkey)
+                    elif rec_branch != "<detached>" and fbr and fbr != "<detached>" and rec_branch == fbr:
+                        if _git_is_ancestor_strict(repo_cwd, fsha, rec_sha, timeout=5.0):
+                            to_close.append(fkey)
+                for fkey in to_close:
+                    fentry = unclosed.pop(fkey)
+                    closed[fkey] = {
+                        "repo_identity": fentry.get("repo_identity") or repo_identity,
+                        "source_branch": fentry.get("source_branch") or rec_branch,
+                        "target_branch": _normalize_branch_ref(str(fentry.get("target_branch") or rec_target)),
+                        "run_num": int(fentry.get("run_num", -1)),
+                        "run": str(fentry.get("run") or fentry.get("run_num", "")),
+                        "head_sha": str(fentry.get("head_sha") or ""),
+                        "merge_base_sha": str(fentry.get("merge_base_sha") or ""),
+                        "reason": str(fentry.get("reason") or ""),
+                        "closed_by_run": run_num,
+                        "closed_by_sha": rec_sha,
+                        "closed_by_branch": rec_branch,
+                        "closed_at": int(time.time()),
+                    }
+                    changed = True
+            else:
+                fkey = f"{repo_identity}::{rec_branch}::{rec_target}::{run_num}"
+                if fkey in closed:
+                    c_entry = closed[fkey]
+                    if isinstance(c_entry, dict) and not c_entry.get("head_sha"):
+                        c_entry.setdefault("repo_identity", repo_identity)
+                        c_entry.setdefault("source_branch", rec_branch)
+                        c_entry.setdefault("target_branch", rec_target)
+                        c_entry.setdefault("run_num", run_num)
+                        c_entry.setdefault("run", str(receipt.get("run") or run_dir.name))
+                        c_entry["head_sha"] = rec_sha
+                        c_entry.setdefault("merge_base_sha", rec_mb)
+                        c_entry.setdefault("reason", diag)
+                        changed = True
+                    continue
+                new_entry = {
+                    "repo_identity": repo_identity,
+                    "source_branch": rec_branch,
+                    "target_branch": rec_target,
+                    "status": "UNCLOSED_FAIL",
+                    "run_num": run_num,
+                    "run": str(receipt.get("run") or run_dir.name),
+                    "head_sha": rec_sha,
+                    "merge_base_sha": rec_mb,
+                    "reason": diag,
+                    "updated_at": int(time.time()),
+                }
+                if unclosed.get(fkey) != new_entry:
+                    unclosed[fkey] = new_entry
+                    changed = True
+
+        if max_seen > last_scanned:
+            persisted["last_scanned_run_num"] = max_seen
+            changed = True
+        if changed or not state_path.is_file():
+            persisted["unclosed_fails"] = unclosed
+            persisted["closed_fails"] = closed
+            _atomic_write_json_0600(state_path, persisted)
+        return dict(unclosed), dict(closed)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def _close_unclosed_fail_entry(
+    runtime_real: Path,
+    fail_entry: dict[str, Any],
+    *,
+    closed_by_run: int,
+    closed_by_sha: str,
+    closed_by_branch: str,
+) -> None:
+    app_dir = runtime_real / "approvals"
+    lock_path = app_dir / ".pre_mr_gate.lock"
+    state_path = app_dir / "pre_mr_delivery_state.json"
+    if not state_path.is_file():
+        return
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        persisted, _ = _read_delivery_state_locked(state_path)
+        unclosed: dict[str, dict[str, Any]] = persisted["unclosed_fails"]
+        closed: dict[str, dict[str, Any]] = persisted["closed_fails"]
+        target_key = (
+            f"{fail_entry.get('repo_identity')}::{fail_entry.get('source_branch')}::"
+            f"{_normalize_branch_ref(str(fail_entry.get('target_branch') or ''))}::{int(fail_entry.get('run_num', -1))}"
+        )
+        unclosed.pop(target_key, None)
+        closed[target_key] = {
+            "repo_identity": str(fail_entry.get("repo_identity") or ""),
+            "source_branch": str(fail_entry.get("source_branch") or "<detached>"),
+            "target_branch": _normalize_branch_ref(str(fail_entry.get("target_branch") or "")),
+            "run_num": int(fail_entry.get("run_num", -1)),
+            "run": str(fail_entry.get("run") or fail_entry.get("run_num", "")),
+            "head_sha": str(fail_entry.get("head_sha") or ""),
+            "merge_base_sha": str(fail_entry.get("merge_base_sha") or ""),
+            "reason": str(fail_entry.get("reason") or ""),
+            "closed_by_run": int(closed_by_run),
+            "closed_by_sha": closed_by_sha,
+            "closed_by_branch": closed_by_branch or "<detached>",
+            "closed_at": int(time.time()),
+        }
+        persisted["unclosed_fails"] = unclosed
+        persisted["closed_fails"] = closed
+        _atomic_write_json_0600(state_path, persisted)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def _find_pre_mr_receipt_verdict(
+    *,
+    source_sha: str,
+    target_branch: str,
+    expected_merge_base: str,
+    has_high_risk: bool,
+    cfg: dict[str, Any],
+    home: Path | None = None,
+    repo_identity: str = "",
+    source_branch: str = "",
+    runs_desc: list[tuple[int, Path, dict[str, Any], dict[str, Any], Path]] | None = None,
+) -> tuple[bool, str, int]:
+    _, runtime_real, _ = _autoloop_protected_roots()
+    ev_root = runtime_real / "evidence"
+    if not ev_root.is_dir():
+        return False, "no autoloop evidence directory found (official pre-mr has not been executed)", -1
+
+    loaded = runs_desc if runs_desc is not None else _load_recent_evidence_runs(ev_root)
+    first_head_issue = ""
+    norm_tgt = _normalize_branch_ref(target_branch)
+    for run_num, run_dir, receipt, git_meta, _att_dir in loaded:
         ok, diag = _validate_pre_mr_receipt_candidate(
             run_dir,
             receipt,
             git_meta,
             source_sha=source_sha,
-            target_branch=target_branch,
+            target_branch=norm_tgt,
             expected_merge_base=expected_merge_base,
             has_high_risk=has_high_risk,
             cfg=cfg,
+            home=home,
+            repo_identity=repo_identity,
+            source_branch=source_branch,
         )
         if ok:
-            return True, diag
+            return True, diag, run_num
         if diag:
             if not first_head_issue:
                 first_head_issue = diag
-            if (
-                isinstance(receipt.get("pre_mr_execution"), dict)
-                and (
-                    not target_branch
-                    or _normalize_branch_ref(str(git_meta.get("requested_base_ref") or ""))
-                    == _normalize_branch_ref(target_branch)
-                )
+            if isinstance(receipt.get("pre_mr_execution"), dict) and (
+                not norm_tgt or _normalize_branch_ref(str(git_meta.get("requested_base_ref") or "")) == norm_tgt
             ):
-                return False, first_head_issue
+                return False, first_head_issue, run_num
 
     if first_head_issue:
-        return False, first_head_issue
-    return False, f"no verified official pre-mr PASS receipt matches HEAD ({source_sha[:9]})"
+        return False, first_head_issue, -1
+    return False, f"no verified official pre-mr PASS receipt matches HEAD ({source_sha[:9]})", -1
 
 
-def _parse_glab_mr_submission(rest: list[str]) -> tuple[bool, str, str, str]:
+def _find_unclosed_fail_entries(
+    *,
+    repo_cwd: str,
+    repo_identity: str,
+    source_branch: str,
+    source_sha: str,
+    target_branch: str,
+    delivery_entries: dict[str, dict[str, Any]],
+    closed_entries: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    norm_tgt = _normalize_branch_ref(target_branch)
+    norm_src_br = _normalize_branch_ref(source_branch)
+    matches: list[dict[str, Any]] = []
+    for entry in delivery_entries.values():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("repo_identity") != repo_identity or entry.get("status") != "UNCLOSED_FAIL":
+            continue
+        e_tgt = _normalize_branch_ref(str(entry.get("target_branch") or ""))
+        if norm_tgt and e_tgt and e_tgt != norm_tgt:
+            continue
+        e_br = _normalize_branch_ref(str(entry.get("source_branch") or ""))
+        e_sha = str(entry.get("head_sha") or "").strip()
+        matched = False
+        if norm_src_br and e_br and e_br != "<detached>" and e_br == norm_src_br:
+            matched = True
+        elif e_sha and e_sha == source_sha:
+            matched = True
+        elif e_sha and _git_is_ancestor_strict(repo_cwd, e_sha, source_sha, timeout=5.0):
+            matched = True
+        if matched:
+            matches.append(entry)
+
+    for c_entry in (closed_entries or {}).values():
+        if not isinstance(c_entry, dict):
+            continue
+        if c_entry.get("repo_identity") != repo_identity:
+            continue
+        c_tgt = _normalize_branch_ref(str(c_entry.get("target_branch") or ""))
+        if norm_tgt and c_tgt and c_tgt != norm_tgt:
+            continue
+        fail_sha = str(c_entry.get("head_sha") or "").strip()
+        if not fail_sha:
+            continue
+        if not _git_is_ancestor_strict(repo_cwd, fail_sha, source_sha, timeout=5.0):
+            continue
+        fix_sha = str(c_entry.get("closed_by_sha") or "").strip()
+        contains_fix = _git_is_ancestor_strict(repo_cwd, fix_sha, source_sha, timeout=5.0) if fix_sha else False
+        if not contains_fix:
+            fix_hint = fix_sha[:9] if fix_sha else "unknown"
+            base_reason = str(c_entry.get("reason") or "").strip()
+            detail = f"historical FAIL (closed by {fix_hint}) re-exposed without fix commit {fix_hint}"
+            if base_reason:
+                detail = f"{detail}; original: {base_reason}"
+            matches.append({
+                "repo_identity": repo_identity,
+                "source_branch": str(c_entry.get("source_branch") or "<detached>"),
+                "target_branch": c_tgt,
+                "status": "UNCLOSED_FAIL",
+                "run_num": int(c_entry.get("run_num", -1)),
+                "run": str(c_entry.get("run") or c_entry.get("run_num", "")),
+                "head_sha": fail_sha,
+                "merge_base_sha": str(c_entry.get("merge_base_sha") or ""),
+                "reason": detail,
+                "reexposed_from_closed": True,
+            })
+
+    matches.sort(key=lambda e: int(e.get("run_num", -1)), reverse=True)
+    return matches
+
+
+def _try_consume_pre_mr_override(
+    *,
+    runtime_real: Path,
+    repo_identity: str,
+    source_sha: str,
+    target_branch: str,
+    accepted_actions: tuple[str, ...] | frozenset[str],
+    home: Path,
+    consume: bool = True,
+    allowed_signers: Path | None = None,
+    delivery_action: str = "",
+) -> tuple[bool, str]:
+    """Verify and (when consume=True) log usage of a commit-SHA-bound signed Ed25519 delivery-chain receipt."""
+    app_dir = runtime_real / "approvals"
+    store_path = app_dir / "pre_mr_overrides.json"
+    if not store_path.is_file():
+        return False, ""
+    lock_path = app_dir / ".pre_mr_gate.lock"
+    audit_path = app_dir / "pre_mr_override_audit.jsonl"
+    norm_tgt = _normalize_branch_ref(target_branch)
+    signers_path = (
+        allowed_signers
+        if allowed_signers is not None
+        else (
+            PRE_MR_OVERRIDE_ALLOWED_SIGNERS
+            if PRE_MR_OVERRIDE_ALLOWED_SIGNERS is not None
+            else (home / ".gemini" / "harness" / "keys" / "pre_mr_override_allowed_signers")
+        )
+    )
+    ovr_mod = _load_override_module(home)
+
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        now = int(time.time())
+        try:
+            data = json.loads(store_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise DeliveryGateInternalError(f"Override receipt store {store_path} is corrupt: {exc}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("receipts"), list):
+            raise DeliveryGateInternalError(f"Override receipt store {store_path} has invalid schema.")
+        for rec in data["receipts"]:
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("consumed_at") is not None:
+                continue
+            issued_at = rec.get("issued_at")
+            expires_at = rec.get("expires_at")
+            if (
+                not isinstance(issued_at, int)
+                or isinstance(issued_at, bool)
+                or not isinstance(expires_at, int)
+                or isinstance(expires_at, bool)
+            ):
+                continue
+            if not (1 <= (expires_at - issued_at) <= 900):
+                continue
+            if issued_at > now + 5 or expires_at < now:
+                continue
+            if str(rec.get("repo_identity") or "") != repo_identity:
+                continue
+            if str(rec.get("source_commit_sha") or "") != source_sha:
+                continue
+            if _normalize_branch_ref(str(rec.get("target_branch") or "")) != norm_tgt:
+                continue
+            if str(rec.get("action") or "") not in accepted_actions:
+                continue
+            sig_ok, _sig_detail = ovr_mod.verify_receipt_signature(rec, allowed_signers=signers_path)
+            if not sig_ok:
+                continue
+            if consume:
+                stage = delivery_action or str(rec.get("action") or "delivery")
+                used_actions = rec.get("used_actions")
+                if not isinstance(used_actions, list):
+                    used_actions = []
+                if stage not in used_actions:
+                    used_actions.append(stage)
+                rec["used_actions"] = used_actions
+                rec["use_count"] = int(rec.get("use_count") or 0) + 1
+                rec["last_used_at"] = now
+                _atomic_write_json_0600(store_path, data)
+                _append_audit_0600(
+                    audit_path,
+                    {
+                        "event": "used",
+                        "ts": now,
+                        "id": rec.get("id"),
+                        "repo_identity": repo_identity,
+                        "source_commit_sha": source_sha,
+                        "target_branch": norm_tgt,
+                        "action": rec.get("action"),
+                        "delivery_action": stage,
+                        "use_count": rec["use_count"],
+                        "reason": rec.get("reason"),
+                        "sig_verified": True,
+                    },
+                )
+            return True, str(rec.get("id") or "override")
+        return False, ""
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def _list_repo_integration_refs(repo_cwd: str, cfg: dict[str, Any]) -> list[str]:
+    found: list[str] = []
+    for cand in cfg.get("integration_refs") or DEFAULT_PRE_MR_INTEGRATION_REFS:
+        rc, _ = _run_git_short(repo_cwd, ["rev-parse", "--verify", cand])
+        if rc == 0 and cand not in found:
+            found.append(cand)
+    return found
+
+
+def _collect_diff_stats(
+    repo_cwd: str,
+    base_ref: str,
+    source_sha: str,
+    cfg: dict[str, Any],
+) -> tuple[bool, list[str], int, int, str]:
+    """Return (ok, changed_files, net_churn, business_files_count, err) using rename-aware `git diff -M`."""
+    changed_files: list[str] = []
+    total_churn = 0
+    if not base_ref:
+        return True, changed_files, total_churn, 0, ""
+    rc_ns, numstat = _run_git_short(
+        repo_cwd,
+        ["-c", "core.quotepath=false", "diff", "-M", "--numstat", f"{base_ref}...{source_sha}"],
+        timeout=10.0,
+    )
+    if rc_ns != 0:
+        return False, [], 0, 0, f"git diff -M --numstat {base_ref}...{source_sha[:9]} failed (rc={rc_ns})"
+    seen_files: set[str] = set()
+    if numstat:
+        for ln in numstat.splitlines():
+            parts = ln.split("\t")
+            if len(parts) >= 3:
+                a_s, d_s, fpath = parts[0], parts[1], parts[-1].strip()
+                paths_to_add: list[str] = []
+                if " => " in fpath:
+                    unpacked_new = re.sub(r"\{[^{}]*? => ([^{}]*?)\}", r"\1", fpath)
+                    unpacked_old = re.sub(r"\{([^{}]*?) => [^{}]*?\}", r"\1", fpath)
+                    if " => " in unpacked_new:
+                        old_p, new_p = unpacked_new.split(" => ", 1)
+                        paths_to_add.extend([old_p.strip(), new_p.strip()])
+                    else:
+                        paths_to_add.extend([unpacked_old.strip(), unpacked_new.strip()])
+                elif fpath:
+                    paths_to_add.append(fpath)
+                for cand_p in paths_to_add:
+                    norm_p = cand_p.replace("//", "/").strip("/")
+                    if norm_p and norm_p not in seen_files:
+                        seen_files.add(norm_p)
+                        changed_files.append(norm_p)
+                if a_s.isdigit():
+                    total_churn += int(a_s)
+                if d_s.isdigit():
+                    total_churn += int(d_s)
+    biz_count = sum(1 for p in changed_files if _is_business_file(p, cfg))
+    return True, changed_files, total_churn, biz_count, ""
+
+
+def _repo_has_native_pre_push_guard(repo_cwd: str) -> bool:
+    rc_hp, custom_hp = _run_git_short(repo_cwd, ["config", "--get", "core.hooksPath"])
+    if rc_hp == 0 and custom_hp.strip():
+        hp = Path(os.path.expanduser(custom_hp.strip()))
+        if not hp.is_absolute():
+            rc_top, repo_top = _run_git_short(repo_cwd, ["rev-parse", "--show-toplevel"])
+            if rc_top != 0 or not repo_top:
+                return False
+            hp = Path(repo_top) / hp
+        hook = Path(os.path.realpath(str(hp))) / "pre-push"
+    else:
+        repo_id = _resolve_repo_identity(repo_cwd)
+        if not repo_id:
+            return False
+        hook = Path(repo_id) / "hooks" / "pre-push"
+    if not hook.is_file() or not os.access(str(hook), os.X_OK):
+        return False
+    try:
+        return PRE_MR_PRE_PUSH_GUARD_MARKER in hook.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
+def _format_override_hint(repo_top: str, source_sha: str, target_branch: str, home: Path, action: str = "delivery") -> str:
+    tgt = _normalize_branch_ref(target_branch) or "<target_branch>"
+    script_ref = _override_script_path(home)
+    return (
+        "(Env bypass disabled by default; for emergency human approval, mint a 15-min Ed25519 delivery-chain receipt "
+        "in your human terminal — covers git push + glab mr create/ready for this exact commit SHA and invalidates on any new commit:\n"
+        f"  python3 {script_ref} issue --repo {repo_top} --commit {source_sha[:12]} "
+        f"--target {tgt} --action {action} --reason \"<approval reason>\" )"
+    )
+
+
+def _evaluate_delivery_gate(
+    *,
+    repo_cwd: str,
+    repo_top: str,
+    source_branch: str,
+    source_sha: str,
+    target_branch: str,
+    resolved_base_ref: str,
+    expected_merge_base: str,
+    delivery_kind: str,
+    override_action: str,
+    cfg: dict[str, Any],
+    home: Path,
+    pushing_integration_branch: bool = False,
+    consume_override: bool = True,
+) -> dict[str, str] | None:
+    """Unified L0 delivery gate for git push, native pre-push, and formal glab MR create/ready."""
+    repo_identity = _resolve_repo_identity(repo_cwd)
+    if not repo_identity:
+        raise DeliveryGateInternalError(f"Cannot resolve repository identity (git-common-dir): {repo_cwd}")
+    _, runtime_real, _ = _autoloop_protected_roots()
+    ev_root = runtime_real / "evidence"
+    runs_desc = _load_recent_evidence_runs(ev_root) if ev_root.is_dir() else []
+    delivery_entries, closed_entries = _reconcile_delivery_state_v3(
+        repo_cwd, repo_identity, runs_desc, runtime_real, cfg, home
+    )
+
+    norm_tgt = _normalize_branch_ref(target_branch)
+    base_hint = f"origin/{norm_tgt}" if norm_tgt else (resolved_base_ref or cfg["default_base_ref"])
+
+    # 1. Unconditional unclosed official FAIL check across ALL matching unclosed & re-exposed closed FAILs
+    fail_target_filter = norm_tgt if (override_action != "git_push" or pushing_integration_branch) else ""
+    matching_fails = _find_unclosed_fail_entries(
+        repo_cwd=repo_cwd,
+        repo_identity=repo_identity,
+        source_branch=source_branch,
+        source_sha=source_sha,
+        target_branch=fail_target_filter,
+        delivery_entries=delivery_entries,
+        closed_entries=closed_entries,
+    )
+    unresolved_fails: list[tuple[dict[str, Any], str]] = []
+    norm_src_br = _normalize_branch_ref(source_branch)
+    for unclosed in matching_fails:
+        fail_run_num = int(unclosed.get("run_num", -1))
+        eff_tgt = _normalize_branch_ref(str(unclosed.get("target_branch") or "")) or norm_tgt
+        eff_mb = _resolve_target_merge_base(repo_cwd, eff_tgt, source_sha) if eff_tgt else expected_merge_base
+        ok_newer, _diag_newer, pass_run_num = _find_pre_mr_receipt_verdict(
+            source_sha=source_sha,
+            target_branch=eff_tgt,
+            expected_merge_base=eff_mb,
+            has_high_risk=True,
+            cfg=cfg,
+            home=home,
+            repo_identity=repo_identity,
+            source_branch=norm_src_br,
+            runs_desc=runs_desc,
+        )
+        if ok_newer and pass_run_num > fail_run_num:
+            fail_br = _normalize_branch_ref(str(unclosed.get("source_branch") or ""))
+            fail_sha = str(unclosed.get("head_sha") or "").strip()
+            if source_sha == fail_sha or (norm_src_br and fail_br and fail_br != "<detached>" and norm_src_br == fail_br):
+                _close_unclosed_fail_entry(
+                    runtime_real,
+                    unclosed,
+                    closed_by_run=pass_run_num,
+                    closed_by_sha=source_sha,
+                    closed_by_branch=norm_src_br,
+                )
+        else:
+            unresolved_fails.append((unclosed, eff_tgt))
+
+    if unresolved_fails:
+        distinct_tgts = list(dict.fromkeys(t for _, t in unresolved_fails))
+        if len(distinct_tgts) == 1:
+            used_ovr, _ = _try_consume_pre_mr_override(
+                runtime_real=runtime_real,
+                repo_identity=repo_identity,
+                source_sha=source_sha,
+                target_branch=distinct_tgts[0],
+                accepted_actions=frozenset({"delivery", override_action}),
+                home=home,
+                consume=consume_override,
+                delivery_action=override_action,
+            )
+            if used_ovr:
+                return None
+        first_fail, first_tgt = unresolved_fails[0]
+        fail_sha = str(first_fail.get("head_sha") or "")[:9]
+        fail_run = first_fail.get("run") or str(first_fail.get("run_num", -1))
+        fail_br = first_fail.get("source_branch") or source_branch or "<unknown>"
+        fail_reason = str(first_fail.get("reason") or "").strip()
+        reason_suffix = f"; reason: {fail_reason}" if fail_reason else ""
+        multi_note = f" ({len(unresolved_fails)} open FAILs across {', '.join(distinct_tgts)})" if len(unresolved_fails) > 1 else ""
+        return _deny(
+            f"Blocked by harness-guard: unclosed official pre-mr FAIL{multi_note} "
+            f"(run-{fail_run} @ {fail_sha}, branch {fail_br} -> {first_tgt or '?'}{reason_suffix}); "
+            f"commit {source_sha[:9]} has not re-passed official dual pre-mr for the same target before {delivery_kind}.\n"
+            f"Re-run official dual pre-mr to PASS:\n"
+            f"  python3 ~/.gemini/harness/autoloop/autoloop_ctl.py run --cwd {repo_top} --review-profile pre-mr --base-ref origin/{first_tgt or 'main'}\n"
+            + _format_override_hint(repo_top, source_sha, first_tgt, home, "delivery")
+        )
+
+    diff_ok, changed_files, total_churn, biz_count, diff_err = _collect_diff_stats(repo_cwd, resolved_base_ref, source_sha, cfg)
+    if resolved_base_ref and not diff_ok:
+        return _deny(
+            f"Blocked by harness-guard: diff calculation failed before {delivery_kind} (fail-closed): {diff_err}."
+        )
+
+    # 2. Pure non-exec doc / non-high-risk tiny churn (<business_file_limit) / empty push exemption
+    if not pushing_integration_branch and override_action == "git_push" and resolved_base_ref and diff_ok and not changed_files and total_churn == 0:
+        return None
+    if not pushing_integration_branch and _is_pre_mr_exempt_diff(changed_files, total_churn, cfg, biz_count):
+        return None
+
+    has_high_risk = (not changed_files) or any(_is_pre_mr_high_risk_path(p, cfg) for p in changed_files)
+    over_churn = total_churn > cfg["churn_review_limit"]
+    over_biz = biz_count >= cfg["business_file_limit"]
+
+    # 3. Ordinary non-high-risk feature branch backup push (<=churn_review_limit, <business_file_limit)
+    if (
+        override_action == "git_push"
+        and not pushing_integration_branch
+        and not has_high_risk
+        and not over_churn
+        and not over_biz
+    ):
+        return None
+
+    # 4. Verify formal 6-tuple official pre-mr PASS receipt
+    ok, diag, _ = _find_pre_mr_receipt_verdict(
+        source_sha=source_sha,
+        target_branch=norm_tgt,
+        expected_merge_base=expected_merge_base,
+        has_high_risk=(has_high_risk or over_biz or over_churn or pushing_integration_branch),
+        cfg=cfg,
+        home=home,
+        repo_identity=repo_identity,
+        source_branch=norm_src_br,
+        runs_desc=runs_desc,
+    )
+    if not ok:
+        used_ovr, _ = _try_consume_pre_mr_override(
+            runtime_real=runtime_real,
+            repo_identity=repo_identity,
+            source_sha=source_sha,
+            target_branch=norm_tgt,
+            accepted_actions=frozenset({"delivery", override_action}),
+            home=home,
+            consume=consume_override,
+            delivery_action=override_action,
+        )
+        if used_ovr:
+            return None
+        scale_notes: list[str] = []
+        if over_churn:
+            scale_notes.append(
+                f"net churn={total_churn} > {cfg['churn_review_limit']} (requires official dual pre-mr PASS; consider vertical split)"
+            )
+        if over_biz:
+            scale_notes.append(
+                f"business files {biz_count} >= {cfg['business_file_limit']} (requires official dual pre-mr PASS)"
+            )
+        scale_prefix = ("; ".join(scale_notes) + "; ") if scale_notes else ""
+        return _deny(
+            f"Blocked by harness-guard: pre-mr receipt check failed before {delivery_kind} ({scale_prefix}{diag}).\n"
+            f"Run official dual pre-mr to PASS for current HEAD:\n"
+            f"  python3 ~/.gemini/harness/autoloop/autoloop_ctl.py run --cwd {repo_top} --review-profile pre-mr --base-ref {base_hint}\n"
+            + _format_override_hint(repo_top, source_sha, norm_tgt, home, "delivery")
+        )
+
+    # 5. Formal 6-tuple heterogeneous pre-mr PASS reached: allow delivery directly without post-PASS churn block
+    # (size alerts remain non-blocking upstream via contract_test_router.py / autoloop).
+    return None
+
+
+def _parse_glab_mr_submission(rest: list[str]) -> tuple[bool, str, str, str, str, str]:
+    """Return (requires_gate, action_kind, source_branch, target_branch, mr_iid, repo_arg)."""
     if not rest:
-        return False, "", "", ""
+        return False, "", "", "", "", ""
     pos: list[str] = []
+    repo_arg = ""
     i = 0
     while i < len(rest):
         tok = rest[i]
         if tok in ("-R", "--repo"):
+            if i + 1 < len(rest):
+                repo_arg = rest[i + 1].strip("\"'")
             i += 2
             continue
         if tok.startswith("--repo="):
+            repo_arg = tok.split("=", 1)[1].strip("\"'")
             i += 1
             continue
         if tok.startswith("-"):
@@ -1446,10 +2752,10 @@ def _parse_glab_mr_submission(rest: list[str]) -> tuple[bool, str, str, str]:
             continue
         pos.append(tok)
         i += 1
-        if len(pos) >= 3:
+        if len(pos) >= 4:
             break
     if not pos:
-        return False, "", "", ""
+        return False, "", "", "", "", ""
     sub1 = pos[0].lower()
     sub2 = pos[1].lower() if len(pos) >= 2 else ""
 
@@ -1483,13 +2789,15 @@ def _parse_glab_mr_submission(rest: list[str]) -> tuple[bool, str, str, str]:
                 source_branch = tok.split("=", 1)[1]
             j += 1
         if is_draft or re.match(r"^\s*(?:draft|wip)\s*:", title.strip("\"'"), re.IGNORECASE):
-            return False, "", "", ""
-        return True, "mr_create", source_branch.strip("\"'"), target_branch.strip("\"'")
+            return False, "", "", "", "", ""
+        return True, "mr_create", source_branch.strip("\"'"), target_branch.strip("\"'"), "", repo_arg
 
     if sub1 == "mr" and sub2 == "update":
         marks_ready = False
         adds_agent_reviewer = False
+        source_branch = ""
         target_branch = ""
+        mr_iid = pos[2].lstrip("!") if len(pos) >= 3 and pos[2].lstrip("!").isdigit() else ""
         j = 0
         while j < len(rest):
             tok = rest[j]
@@ -1511,10 +2819,16 @@ def _parse_glab_mr_submission(rest: list[str]) -> tuple[bool, str, str, str]:
                 continue
             elif tok.startswith(("--target-branch=", "-b=")):
                 target_branch = tok.split("=", 1)[1]
+            elif tok in ("-s", "--source-branch") and j + 1 < len(rest):
+                source_branch = rest[j + 1]
+                j += 2
+                continue
+            elif tok.startswith(("--source-branch=", "-s=")):
+                source_branch = tok.split("=", 1)[1]
             j += 1
         if marks_ready or adds_agent_reviewer:
-            return True, "mr_update_review", "", target_branch.strip("\"'")
-        return False, "", "", ""
+            return True, "mr_update_review", source_branch.strip("\"'"), target_branch.strip("\"'"), mr_iid, repo_arg
+        return False, "", "", "", "", ""
 
     if sub1 == "api":
         api_idx = next((idx for idx, t in enumerate(rest) if t.lower() == "api"), 0)
@@ -1588,9 +2902,31 @@ def _parse_glab_mr_submission(rest: list[str]) -> tuple[bool, str, str, str]:
             and not is_draft
             and not re.match(r"^\s*(?:draft|wip)\s*:", title, re.IGNORECASE)
         ):
-            return True, "api_mr_create", source_branch, target_branch
+            return True, "api_mr_create", source_branch, target_branch, "", repo_arg
 
-    return False, "", "", ""
+    return False, "", "", "", "", ""
+
+
+def _resolve_glab_mr_metadata_ro(mr_iid: str, repo_arg: str, repo_cwd: str) -> tuple[str, str, str]:
+    if not mr_iid:
+        return "", "", ""
+    cmd = ["glab", "mr", "view", mr_iid, "--output", "json"]
+    if repo_arg:
+        cmd.extend(["--repo", repo_arg])
+    try:
+        proc = subprocess.run(cmd, cwd=repo_cwd or None, capture_output=True, text=True, timeout=5)
+        if proc.returncode != 0 or not proc.stdout:
+            return "", "", ""
+        obj = json.loads(proc.stdout)
+        if not isinstance(obj, dict):
+            return "", "", ""
+        sb = _normalize_branch_ref(str(obj.get("source_branch") or ""))
+        tb = _normalize_branch_ref(str(obj.get("target_branch") or ""))
+        diff_refs = obj.get("diff_refs") if isinstance(obj.get("diff_refs"), dict) else {}
+        sha = str(diff_refs.get("head_sha") or obj.get("sha") or "").strip()
+        return sb, tb, sha
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return "", "", ""
 
 
 def _check_glab_pre_mr_receipt(
@@ -1600,7 +2936,9 @@ def _check_glab_pre_mr_receipt(
     home: Path,
 ) -> dict[str, str] | None:
     bypass_env = cfg["bypass_env"]
-    if os.environ.get(bypass_env, "0") == "1":
+    allow_env_bypass = bool(cfg.get("allow_env_bypass", False))
+    env_bypass_global = os.environ.get(bypass_env, "0") == "1"
+    if allow_env_bypass and env_bypass_global:
         return None
     glab_dir: Path | None = (
         Path(os.path.realpath(str(_expand_path(eff_cwd, home))))
@@ -1623,9 +2961,10 @@ def _check_glab_pre_mr_receipt(
             continue
         if exe_name != "glab":
             continue
-        if env_vars.get(bypass_env) == "1":
+        env_bypass_local = env_vars.get(bypass_env) == "1"
+        if allow_env_bypass and env_bypass_local:
             continue
-        requires_gate, action_kind, source_branch, target_branch = _parse_glab_mr_submission(rest)
+        requires_gate, action_kind, source_branch, target_branch, mr_iid, repo_arg = _parse_glab_mr_submission(rest)
         if not requires_gate:
             continue
         seg_dir = glab_dir
@@ -1635,27 +2974,491 @@ def _check_glab_pre_mr_receipt(
                 seg_dir = resolved_d
         repo_cwd = str(seg_dir) if seg_dir is not None else eff_cwd
         if not repo_cwd or not Path(repo_cwd).is_dir():
-            continue
+            return _deny("Blocked by harness-guard: formal MR delivery cannot locate a valid git repository (fail-closed).")
         rc_top, repo_top = _run_git_short(repo_cwd, ["rev-parse", "--show-toplevel"])
         if rc_top != 0 or not repo_top:
-            continue
-        if action_kind == "mr_update_review":
-            rc_br, cur_branch = _run_git_short(repo_cwd, ["branch", "--show-current"])
-            if rc_br != 0 or not cur_branch or cfg["integration_branch_re"].match(cur_branch):
-                continue
+            return _deny("Blocked by harness-guard: formal MR delivery cannot resolve git repository root (fail-closed).")
 
-        ref_to_resolve = source_branch or "HEAD"
-        rc_sha, source_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", ref_to_resolve])
-        if rc_sha != 0 or not source_sha:
-            rc_sha, source_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", "HEAD"])
-            if rc_sha != 0 or not source_sha:
-                continue
+        rc_br, cur_branch = _run_git_short(repo_cwd, ["branch", "--show-current"])
+        cur_branch = _normalize_branch_ref(cur_branch) if rc_br == 0 else ""
+
+        override_action = "mr_ready" if action_kind == "mr_update_review" else "mr_create"
+        delivery_kind = "MR ready/review submission" if action_kind == "mr_update_review" else "formal MR creation"
+
+        meta_sha = ""
+        if action_kind == "mr_update_review":
+            need_meta = (
+                not source_branch
+                or not target_branch
+                or not cur_branch
+                or bool(cfg["integration_branch_re"].match(cur_branch))
+            )
+            if mr_iid and need_meta:
+                m_sb, m_tb, m_sha = _resolve_glab_mr_metadata_ro(mr_iid, repo_arg, repo_cwd)
+                if not source_branch and m_sb:
+                    source_branch = m_sb
+                if not target_branch and m_tb:
+                    target_branch = m_tb
+                if m_sha:
+                    meta_sha = m_sha
+            if not source_branch and (not cur_branch or cfg["integration_branch_re"].match(cur_branch)):
+                return _deny(
+                    f"Blocked by harness-guard: checkout is on integration/detached ref ({cur_branch or 'detached'}) "
+                    f"and MR (!{mr_iid or '?'}) source branch could not be resolved (fail-closed). "
+                    "Switch to the feature branch or pass explicit `-s <source_branch> -b <target_branch>`."
+                )
+
+        source_sha = ""
+        if meta_sha:
+            rc_msha, verified_msha = _run_git_short(repo_cwd, ["rev-parse", "--verify", f"{meta_sha}^{{commit}}"])
+            if rc_msha == 0 and verified_msha:
+                source_sha = verified_msha
+            else:
+                return _deny(
+                    f"Blocked by harness-guard: authoritative remote MR commit {meta_sha[:12]} for !{mr_iid or '?'} "
+                    "is missing locally (fail-closed); run `git fetch` rather than falling back to a stale local branch."
+                )
+        if not source_sha:
+            if source_branch:
+                for cand_ref in (source_branch, f"origin/{source_branch}"):
+                    rc_sha, resolved_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", f"{cand_ref}^{{commit}}"])
+                    if rc_sha == 0 and resolved_sha:
+                        source_sha = resolved_sha
+                        break
+                if not source_sha:
+                    return _deny(
+                        f"Blocked by harness-guard: source branch {source_branch!r} could not be resolved locally (fail-closed); "
+                        "run `git fetch` or verify `-s <source_branch>`."
+                    )
+            else:
+                rc_sha, resolved_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", "HEAD^{commit}"])
+                if rc_sha != 0 or not resolved_sha:
+                    return _deny(f"Blocked by harness-guard: cannot resolve HEAD commit before {delivery_kind} (fail-closed).")
+                source_sha = resolved_sha
+
+        eff_source_branch = _normalize_branch_ref(source_branch) if source_branch else cur_branch
 
         resolved_base_ref = ""
         expected_merge_base = ""
-        if target_branch:
-            norm_tgt = _normalize_branch_ref(target_branch)
-            for cand in (f"origin/{norm_tgt}", norm_tgt):
+        norm_tgt = _normalize_branch_ref(target_branch)
+        if not norm_tgt:
+            return _deny(
+                f"Blocked by harness-guard: {delivery_kind} omitted target branch (fail-closed); "
+                "refusing to guess default branch. Pass explicit `-b <target_branch>`."
+            )
+        for cand in (f"origin/{norm_tgt}", norm_tgt):
+            rc_c, _ = _run_git_short(repo_cwd, ["rev-parse", "--verify", cand])
+            if rc_c == 0:
+                resolved_base_ref = cand
+                rc_mb, mb = _run_git_short(repo_cwd, ["merge-base", cand, source_sha])
+                if rc_mb == 0 and mb:
+                    expected_merge_base = mb
+                break
+        if not resolved_base_ref:
+            return _deny(
+                f"Blocked by harness-guard: target branch {norm_tgt!r} cannot be resolved locally (fail-closed); "
+                "run `git fetch` and verify `-b <target_branch>`."
+            )
+
+        denied = _evaluate_delivery_gate(
+            repo_cwd=repo_cwd,
+            repo_top=repo_top,
+            source_branch=eff_source_branch,
+            source_sha=source_sha,
+            target_branch=norm_tgt,
+            resolved_base_ref=resolved_base_ref,
+            expected_merge_base=expected_merge_base,
+            delivery_kind=delivery_kind,
+            override_action=override_action,
+            cfg=cfg,
+            home=home,
+            pushing_integration_branch=False,
+            consume_override=True,
+        )
+        if denied is not None:
+            if not allow_env_bypass and (env_bypass_global or env_bypass_local):
+                denied["reason"] = (
+                    denied["reason"]
+                    + f"\n(Note: `{bypass_env}=1` env bypass is disabled by policy; use an Ed25519 signed human override receipt.)"
+                )
+            return denied
+    return None
+
+
+def _is_mutating_git_hooks_path_config(rest: list[str]) -> bool:
+    """Return True if `git ... config ...` attempts to set, add, replace, or unset `core.hooksPath`."""
+    i = 0
+    git_global_with_arg = {
+        "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+    }
+    subcmd = ""
+    sub_idx = -1
+    while i < len(rest):
+        tok = rest[i]
+        if tok in git_global_with_arg and i + 1 < len(rest):
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        subcmd = tok.lower()
+        sub_idx = i
+        break
+    if subcmd != "config" or sub_idx < 0:
+        return False
+
+    cfg_args = rest[sub_idx + 1 :]
+    if not cfg_args:
+        return False
+    cfg_flags_with_arg = {"-f", "--file", "--blob", "--type", "--default", "--expiry-date"}
+    readonly_flags = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"}
+    mutate_flags = {"--unset", "--unset-all", "--replace-all", "--add", "--rename-section", "--remove-section"}
+
+    has_readonly = False
+    has_mutate = False
+    pos: list[str] = []
+    j = 0
+    end_of_opts = False
+    while j < len(cfg_args):
+        tok = cfg_args[j]
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            j += 1
+            continue
+        if not end_of_opts and tok.startswith("-"):
+            low = tok.lower()
+            if low in readonly_flags:
+                has_readonly = True
+            elif low in mutate_flags:
+                has_mutate = True
+            elif low in cfg_flags_with_arg and j + 1 < len(cfg_args):
+                j += 2
+                continue
+            j += 1
+            continue
+        pos.append(tok)
+        j += 1
+
+    if not pos:
+        return False
+    # Support Git 2.46+ `git config set|unset|get ...` subcommand syntax
+    first_low = pos[0].lower()
+    if first_low in ("set", "unset"):
+        has_mutate = True
+        pos = pos[1:]
+    elif first_low in ("get", "list"):
+        has_readonly = True
+        pos = pos[1:]
+    if not pos:
+        return False
+    key_tok = pos[0].strip("\"'").lower()
+    key_name = key_tok.split("=", 1)[0]
+    if key_name != "core.hookspath":
+        return False
+    if has_mutate:
+        return True
+    if "=" in key_tok or (not has_readonly and len(pos) >= 2):
+        return True
+    return False
+
+
+def _has_forbidden_git_inline_env(env_vars: dict[str, str] | None) -> list[str]:
+    if not env_vars:
+        return []
+    hits: list[str] = []
+    for k in env_vars:
+        ku = k.upper()
+        if ku in _GIT_INLINE_OVERRIDE_ENV_KEYS or ku.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            hits.append(k)
+    return hits
+
+
+def _parse_git_push_invocation(rest: list[str], base_cwd: str, home: Path) -> tuple[bool, str, str, list[str], dict[str, bool]]:
+    eff_dir = Path(os.path.realpath(str(_expand_path(base_cwd, home)))) if base_cwd.strip() else None
+    i = 0
+    git_global_with_arg = {
+        "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+    }
+    subcmd = ""
+    sub_idx = -1
+    overrides_hooks_path = False
+    overrides_repo_pointer = False
+    overrides_alias = False
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "-C" and i + 1 < len(rest):
+            raw_d = rest[i + 1].strip("\"'")
+            p = _expand_path(raw_d, home)
+            if not p.is_absolute() and eff_dir is not None:
+                p = eff_dir / p
+            eff_dir = Path(os.path.realpath(str(p)))
+            i += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            raw_d = tok[2:].strip("\"'")
+            p = _expand_path(raw_d, home)
+            if not p.is_absolute() and eff_dir is not None:
+                p = eff_dir / p
+            eff_dir = Path(os.path.realpath(str(p)))
+            i += 1
+            continue
+        if tok in ("--git-dir", "--work-tree") and i + 1 < len(rest):
+            overrides_repo_pointer = True
+            i += 2
+            continue
+        if tok.startswith(("--git-dir=", "--work-tree=")):
+            overrides_repo_pointer = True
+            i += 1
+            continue
+        if tok in ("-c", "--config-env") and i + 1 < len(rest):
+            low_c = rest[i + 1].lower()
+            if "core.hookspath" in low_c:
+                overrides_hooks_path = True
+            if low_c.startswith("alias.") or "alias." in low_c:
+                overrides_alias = True
+            i += 2
+            continue
+        if (tok.startswith("-c") and len(tok) > 2) or tok.startswith("--config-env="):
+            low_c = tok.lower()
+            if "core.hookspath" in low_c:
+                overrides_hooks_path = True
+            if "alias." in low_c:
+                overrides_alias = True
+            i += 1
+            continue
+        if tok in git_global_with_arg and i + 1 < len(rest):
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        subcmd = tok.lower()
+        sub_idx = i
+        break
+
+    empty_flags = {
+        "is_all": False,
+        "is_mirror": False,
+        "is_tags": False,
+        "is_follow_tags": False,
+        "is_dry_run": False,
+        "is_delete": False,
+        "is_no_verify": False,
+        "overrides_hooks_path": overrides_hooks_path,
+        "overrides_repo_pointer": overrides_repo_pointer,
+        "overrides_alias": overrides_alias,
+    }
+    if overrides_hooks_path or overrides_alias:
+        return True, str(eff_dir) if eff_dir else base_cwd, "", [], empty_flags
+    if subcmd != "push" or sub_idx < 0:
+        return False, str(eff_dir) if eff_dir else base_cwd, "", [], empty_flags
+
+    push_args = rest[sub_idx + 1 :]
+    push_flags_with_arg = {"--repo", "-o", "--push-option", "--receive-pack", "--exec"}
+    flags = dict(empty_flags)
+    remote_override = ""
+    pos: list[str] = []
+    j = 0
+    end_of_opts = False
+    while j < len(push_args):
+        tok = push_args[j]
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            j += 1
+            continue
+        if not end_of_opts and tok.startswith("-"):
+            if tok in ("-n", "--dry-run", "-h", "--help"):
+                flags["is_dry_run"] = True
+            elif tok in ("-d", "--delete"):
+                flags["is_delete"] = True
+            elif tok == "--no-verify":
+                flags["is_no_verify"] = True
+            elif tok == "--all":
+                flags["is_all"] = True
+            elif tok == "--mirror":
+                flags["is_mirror"] = True
+            elif tok == "--tags":
+                flags["is_tags"] = True
+            elif tok == "--follow-tags":
+                flags["is_follow_tags"] = True
+            elif tok == "--repo" and j + 1 < len(push_args):
+                remote_override = push_args[j + 1].strip("\"'")
+                j += 2
+                continue
+            elif tok.startswith("--repo="):
+                remote_override = tok.split("=", 1)[1].strip("\"'")
+            elif tok in push_flags_with_arg and j + 1 < len(push_args):
+                j += 2
+                continue
+            j += 1
+            continue
+        pos.append(tok)
+        j += 1
+
+    if flags["is_dry_run"] or flags["is_delete"]:
+        return False, str(eff_dir) if eff_dir else base_cwd, "", [], flags
+
+    remote_name = pos[0].strip("\"'") if pos else (remote_override or "origin")
+    refspecs = pos[1:] if len(pos) >= 2 else []
+    return True, str(eff_dir) if eff_dir else base_cwd, remote_name, refspecs, flags
+
+
+def _select_push_base_ref(repo_cwd: str, source_sha: str, int_refs: list[str]) -> tuple[str, str]:
+    best_ref = ""
+    best_mb = ""
+    best_dist: int | None = None
+    for cand in int_refs:
+        rc_mb, mb = _run_git_short(repo_cwd, ["merge-base", cand, source_sha], timeout=5.0)
+        if rc_mb != 0 or not mb:
+            continue
+        rc_cnt, cnt_s = _run_git_short(repo_cwd, ["rev-list", "--count", f"{mb}..{source_sha}"], timeout=5.0)
+        dist = int(cnt_s) if rc_cnt == 0 and cnt_s.isdigit() else 10**9
+        if best_dist is None or dist < best_dist:
+            best_dist = dist
+            best_ref = cand
+            best_mb = mb
+    return best_ref, best_mb
+
+
+def _check_git_push_pre_mr(
+    rest: list[str],
+    cwd: str,
+    cfg: dict[str, Any],
+    home: Path,
+    *,
+    env_vars: dict[str, str] | None = None,
+) -> dict[str, str] | None:
+    is_push, repo_cwd, remote_name, refspecs, flags = _parse_git_push_invocation(rest, cwd, home)
+    if not is_push:
+        return None
+    if flags["overrides_hooks_path"]:
+        return _deny("Blocked by harness-guard: overriding `core.hooksPath` via `git -c` is prohibited (fail-closed).")
+    if flags["overrides_alias"]:
+        return _deny("Blocked by harness-guard: inline `git -c alias.*` configuration override is prohibited (fail-closed).")
+    if flags["overrides_repo_pointer"]:
+        return _deny(
+            "Blocked by harness-guard: `--git-dir` / `--work-tree` repository pointer override on `git push` is prohibited (fail-closed); "
+            "use `git -C <repo> push` instead."
+        )
+    bad_env_keys = _has_forbidden_git_inline_env(env_vars)
+    if bad_env_keys:
+        return _deny(
+            f"Blocked by harness-guard: inline Git repo/config env override ({', '.join(bad_env_keys)}) on `git push` is prohibited (fail-closed); "
+            "use `git -C <repo> push` instead."
+        )
+    if not repo_cwd or not Path(repo_cwd).is_dir():
+        return _deny("Blocked by harness-guard: git push cannot locate a valid git repository (fail-closed).")
+    rc_top, repo_top = _run_git_short(repo_cwd, ["rev-parse", "--show-toplevel"])
+    if rc_top != 0 or not repo_top:
+        return _deny("Blocked by harness-guard: git push cannot resolve git repository root (fail-closed).")
+
+    if flags["is_no_verify"]:
+        return _deny("Blocked by harness-guard: `git push --no-verify` is prohibited (fail-closed).")
+    if flags["is_mirror"]:
+        return _deny("Blocked by harness-guard: `git push --mirror` implicit push is prohibited (fail-closed); use explicit refspecs.")
+
+    if flags["is_tags"] and not refspecs and not flags["is_all"] and not flags["is_follow_tags"]:
+        return None
+
+    rc_cur, cur_branch = _run_git_short(repo_cwd, ["branch", "--show-current"])
+    cur_branch = _normalize_branch_ref(cur_branch) if rc_cur == 0 else ""
+
+    eff_refspecs = list(refspecs)
+    if not eff_refspecs and not flags["is_all"]:
+        rc_rpush, rpush_out = _run_git_short(repo_cwd, ["config", "--get-all", f"remote.{remote_name}.push"])
+        if rc_rpush == 0 and rpush_out:
+            eff_refspecs = [ln.strip() for ln in rpush_out.splitlines() if ln.strip()]
+
+    targets: list[tuple[str, str, str]] = []
+    if flags["is_all"]:
+        rc_brs, out_brs = _run_git_short(repo_cwd, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        if rc_brs != 0:
+            return _deny("Blocked by harness-guard: `git push --all` failed to list local branches (fail-closed).")
+        for b in out_brs.splitlines():
+            nb = _normalize_branch_ref(b)
+            if nb:
+                targets.append((b.strip(), nb, nb))
+    elif not eff_refspecs:
+        rc_pd, push_default = _run_git_short(repo_cwd, ["config", "--get", "push.default"])
+        if rc_pd == 0 and push_default.strip().lower() == "matching":
+            return _deny("Blocked by harness-guard: implicit `push.default=matching` push is prohibited (fail-closed); pass explicit refspecs.")
+        if not cur_branch:
+            return _deny("Blocked by harness-guard: implicit bare `git push` from detached HEAD is prohibited (fail-closed).")
+        dst_br = cur_branch
+        rc_up, up_ref = _run_git_short(repo_cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        if rc_up == 0 and up_ref and "/" in up_ref:
+            up_remote, up_branch = up_ref.split("/", 1)
+            if up_remote == remote_name and up_branch:
+                dst_br = _normalize_branch_ref(up_branch)
+        targets.append(("HEAD", dst_br, cur_branch))
+    else:
+        for raw_spec in eff_refspecs:
+            spec = raw_spec.strip("\"'")
+            if spec.startswith("+"):
+                spec = spec[1:]
+            if spec == ":":
+                return _deny("Blocked by harness-guard: matching refspec `:` is prohibited (fail-closed); use explicit branch refspecs.")
+            if "*" in spec or "?" in spec or "[" in spec:
+                return _deny(f"Blocked by harness-guard: wildcard refspec `{raw_spec}` is prohibited (fail-closed).")
+            if ":" in spec:
+                src_ref, dst_ref = spec.split(":", 1)
+                src_ref = src_ref.strip()
+                dst_ref = dst_ref.strip()
+                if not src_ref:
+                    if not dst_ref:
+                        return _deny("Blocked by harness-guard: matching refspec `:` is prohibited (fail-closed).")
+                    continue  # Remote deletion
+                if dst_ref.startswith("refs/tags/"):
+                    continue  # Explicit tag destination push
+                if not dst_ref:
+                    if src_ref.startswith("refs/tags/"):
+                        return _deny(
+                            f"Blocked by harness-guard: empty destination for tag source `{raw_spec}` (fail-closed); "
+                            "specify explicit destination ref."
+                        )
+                    dst_br = _normalize_branch_ref(src_ref)
+                else:
+                    dst_br = _normalize_branch_ref(dst_ref)
+            else:
+                src_ref = spec
+                if src_ref.startswith("refs/tags/"):
+                    continue
+                rc_tag, _ = _run_git_short(repo_cwd, ["show-ref", "--verify", f"refs/tags/{src_ref}"])
+                rc_br_chk, _ = _run_git_short(repo_cwd, ["show-ref", "--verify", f"refs/heads/{src_ref}"])
+                if rc_tag == 0 and rc_br_chk != 0:
+                    continue
+                dst_br = _normalize_branch_ref(src_ref)
+            if not src_ref:
+                return _deny(f"Blocked by harness-guard: unparseable refspec `{raw_spec}` (fail-closed).")
+            if src_ref == "HEAD":
+                src_br = cur_branch
+            else:
+                norm_src = _normalize_branch_ref(src_ref)
+                rc_lb, _ = _run_git_short(repo_cwd, ["show-ref", "--verify", f"refs/heads/{norm_src}"])
+                src_br = norm_src if rc_lb == 0 else dst_br
+            targets.append((src_ref, dst_br, src_br))
+
+    if not targets:
+        return None
+
+    has_native_pre_push = _repo_has_native_pre_push_guard(repo_cwd)
+    consume_here = not has_native_pre_push
+    int_refs = _list_repo_integration_refs(repo_cwd, cfg)
+
+    for src_ref, dst_branch, src_branch in targets:
+        rc_sha, source_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", f"{src_ref}^{{commit}}"])
+        if rc_sha != 0 or not source_sha:
+            return _deny(
+                f"Blocked by harness-guard: cannot resolve pushed source ref `{src_ref}` to a commit (fail-closed)."
+            )
+
+        pushing_integration = bool(dst_branch and cfg["integration_branch_re"].match(dst_branch))
+        resolved_base_ref = ""
+        expected_merge_base = ""
+        target_branch = ""
+        if pushing_integration:
+            target_branch = dst_branch
+            for cand in (f"{remote_name}/{dst_branch}", f"origin/{dst_branch}", dst_branch):
                 rc_c, _ = _run_git_short(repo_cwd, ["rev-parse", "--verify", cand])
                 if rc_c == 0:
                     resolved_base_ref = cand
@@ -1663,70 +3466,100 @@ def _check_glab_pre_mr_receipt(
                     if rc_mb == 0 and mb:
                         expected_merge_base = mb
                     break
+        elif int_refs:
+            resolved_base_ref, expected_merge_base = _select_push_base_ref(repo_cwd, source_sha, int_refs)
+            target_branch = _normalize_branch_ref(resolved_base_ref)
         else:
-            for cand in (cfg["default_base_ref"], "origin/main", "origin/master", "origin/develop"):
+            for cand in (f"{remote_name}/{dst_branch}", f"origin/{dst_branch}"):
                 rc_c, _ = _run_git_short(repo_cwd, ["rev-parse", "--verify", cand])
                 if rc_c == 0:
                     resolved_base_ref = cand
+                    rc_mb, mb = _run_git_short(repo_cwd, ["merge-base", cand, source_sha])
+                    if rc_mb == 0 and mb:
+                        expected_merge_base = mb
+                    target_branch = dst_branch
                     break
 
-        changed_files: list[str] = []
-        total_churn = 0
-        if resolved_base_ref:
-            rc_ns, numstat = _run_git_short(
-                repo_cwd,
-                ["-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", f"{resolved_base_ref}...{source_sha}"],
+        if not resolved_base_ref and not pushing_integration:
+            repo_identity = _resolve_repo_identity(repo_cwd)
+            if not repo_identity:
+                raise DeliveryGateInternalError(f"Cannot resolve repository identity: {repo_cwd}")
+            _, runtime_real, _ = _autoloop_protected_roots()
+            ev_root = runtime_real / "evidence"
+            runs_desc = _load_recent_evidence_runs(ev_root) if ev_root.is_dir() else []
+            entries, closed_entries = _reconcile_delivery_state_v3(
+                repo_cwd, repo_identity, runs_desc, runtime_real, cfg, home
             )
-            if rc_ns == 0 and numstat:
-                for ln in numstat.splitlines():
-                    parts = ln.split("\t")
-                    if len(parts) >= 3:
-                        a_s, d_s, fpath = parts[0], parts[1], parts[-1].strip()
-                        if " => " in fpath:
-                            unpacked = re.sub(r"\{[^{}]*? => ([^{}]*?)\}", r"\1", fpath)
-                            if " => " in unpacked:
-                                old_p, new_p = unpacked.split(" => ", 1)
-                                for cand_p in (old_p.strip(), new_p.strip()):
-                                    if cand_p:
-                                        changed_files.append(cand_p)
-                            elif unpacked:
-                                changed_files.append(unpacked)
-                        elif fpath:
-                            changed_files.append(fpath)
-                        if a_s.isdigit():
-                            total_churn += int(a_s)
-                        if d_s.isdigit():
-                            total_churn += int(d_s)
+            matching_fails = _find_unclosed_fail_entries(
+                repo_cwd=repo_cwd,
+                repo_identity=repo_identity,
+                source_branch=src_branch,
+                source_sha=source_sha,
+                target_branch="",
+                delivery_entries=entries,
+                closed_entries=closed_entries,
+            )
+            if not matching_fails:
+                continue
+            target_branch = _normalize_branch_ref(str(matching_fails[0].get("target_branch") or ""))
 
-        if _is_pre_mr_exempt_diff(changed_files, total_churn, cfg):
-            continue
-
-        has_high_risk = (not changed_files) or any(_is_pre_mr_high_risk_path(p, cfg) for p in changed_files)
-        ok, diag = _find_pre_mr_receipt_verdict(
+        denied = _evaluate_delivery_gate(
+            repo_cwd=repo_cwd,
+            repo_top=repo_top,
+            source_branch=src_branch,
             source_sha=source_sha,
             target_branch=target_branch,
+            resolved_base_ref=resolved_base_ref,
             expected_merge_base=expected_merge_base,
-            has_high_risk=has_high_risk,
+            delivery_kind=f"git push ({src_ref} -> {dst_branch or src_branch or 'remote'})",
+            override_action="git_push",
             cfg=cfg,
+            home=home,
+            pushing_integration_branch=pushing_integration,
+            consume_override=consume_here,
         )
-        if ok:
-            continue
-
-        base_hint = (
-            f"origin/{_normalize_branch_ref(target_branch)}"
-            if target_branch
-            else (resolved_base_ref or cfg["default_base_ref"])
-        )
-        return _deny(
-            f"Blocked by harness-guard: pre-mr receipt check failed before MR submission ({diag}).\n"
-            f"Run official dual pre-mr to PASS for current HEAD:\n"
-            f"  python3 ~/.gemini/harness/autoloop/autoloop_ctl.py run --cwd {repo_top} --review-profile pre-mr --base-ref {base_hint}\n"
-            f"(Set {bypass_env}=1 only for explicit emergency overrides.)"
-        )
+        if denied is not None:
+            return denied
     return None
 
 
-def check_shell_command(args: dict[str, Any], cwd: str, policy: dict[str, Any]) -> dict[str, str]:
+def _is_agent_override_issue_call(exe: str, rest: list[str]) -> bool:
+    exe_name = Path(exe).name.lower()
+    forbidden_subcmds = {"issue", "init-key"}
+    if exe_name == "pre_mr_override.py":
+        return any(tok in forbidden_subcmds for tok in rest)
+    if PYTHON_EXE_RE.match(exe_name):
+        for i, tok in enumerate(rest):
+            if "pre_mr_override.py" in tok:
+                return any(t in forbidden_subcmds for t in rest[i + 1 :])
+    return False
+
+
+def _text_looks_like_delivery(text: str) -> bool:
+    return bool(text and DELIVERY_TEXT_HINT_RE.search(text))
+
+
+def _raw_payload_looks_like_delivery(raw: str) -> bool:
+    return _text_looks_like_delivery(raw)
+
+
+def _extract_shell_c_payload(rest: list[str]) -> str | None:
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--":
+            break
+        if tok in ("-c", "-lc", "-ic", "-ec", "-xc") or (
+            tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]
+        ):
+            if i + 1 < len(rest):
+                return rest[i + 1]
+            return ""
+        i += 1
+    return None
+
+
+def check_shell_command(args: dict[str, Any], cwd: str, policy: dict[str, Any], *, _depth: int = 0) -> dict[str, str]:
     cmd_text = None
     for key in ("CommandLine", "command", "cmd"):
         val = args.get(key)
@@ -1751,18 +3584,108 @@ def check_shell_command(args: dict[str, Any], cwd: str, policy: dict[str, Any]) 
         r for r in (policy.get("blocked_commands") or []) if isinstance(r, dict) and r.get("enabled", True) is not False
     ]
 
+    segments = _split_shell_segments(cmd_text)
+    if not segments and pm_cfg and _text_looks_like_delivery(cmd_text):
+        return _deny(
+            "Blocked by harness-guard: unparseable shell quoting around delivery command (fail-closed); "
+            "invoke `git push` or `glab mr` directly without nested quoting."
+        )
+
+    shell_dir: Path | None = (
+        Path(os.path.realpath(str(_expand_path(eff_cwd, home))))
+        if eff_cwd.strip()
+        else None
+    )
+
     if pm_cfg and "glab" in cmd_text.lower():
-        pm_verdict = _check_glab_pre_mr_receipt(cmd_text, eff_cwd, pm_cfg, home)
+        try:
+            pm_verdict = _check_glab_pre_mr_receipt(cmd_text, eff_cwd, pm_cfg, home)
+        except DeliveryGateInternalError:
+            raise
+        except Exception as exc:
+            raise DeliveryGateInternalError(f"glab MR delivery gate failed: {type(exc).__name__}: {exc}") from exc
         if pm_verdict is not None:
             return pm_verdict
 
-    for seg in _split_shell_segments(cmd_text):
-        env_vars, exe, rest, _ = _unwrap_command(seg)
+    for seg in segments:
+        env_vars, exe, rest, chdir_targets = _unwrap_command(seg)
         if not exe:
             continue
 
+        seg_dir = shell_dir
+        for d in chdir_targets:
+            resolved_d = _resolve_shell_path(d, seg_dir, home)
+            if resolved_d is not None:
+                seg_dir = resolved_d
+        cur_cwd_str = str(seg_dir) if seg_dir is not None else eff_cwd
+
         exe_name = Path(exe).name
+        exe_low = exe_name.lower()
         exe_expanded = str(_expand_path(exe, home))
+
+        if exe_low in ("cd", "pushd"):
+            target_dir = next((a for a in rest if not a.startswith("-")), "")
+            if target_dir:
+                resolved_cd = _resolve_shell_path(target_dir, shell_dir, home)
+                if resolved_cd is not None:
+                    shell_dir = resolved_cd
+            else:
+                shell_dir = home
+            continue
+
+        if _is_agent_override_issue_call(exe, rest):
+            return _deny(
+                "Blocked by harness-guard: Ed25519 approval keys and override receipts may only be issued in an "
+                "interactive human terminal; Agent invocation of `pre_mr_override.py issue / init-key` is prohibited."
+            )
+
+        if exe_low in SHELL_EXEC_WRAPPERS:
+            inner = _extract_shell_c_payload(rest)
+            if inner is not None:
+                if _depth >= 4:
+                    if _text_looks_like_delivery(inner):
+                        return _deny("Blocked by harness-guard: nested shell wrapper around delivery command is prohibited (fail-closed).")
+                else:
+                    sub_verdict = check_shell_command({"CommandLine": inner}, cur_cwd_str, policy, _depth=_depth + 1)
+                    if sub_verdict.get("decision") == "deny":
+                        return sub_verdict
+            elif pm_cfg and _text_looks_like_delivery(" ".join(rest)):
+                return _deny("Blocked by harness-guard: shell script wrapper around delivery command is prohibited (fail-closed).")
+
+        if exe_low == "eval":
+            inner_eval = " ".join(rest).strip()
+            if inner_eval:
+                if _depth >= 4 and _text_looks_like_delivery(inner_eval):
+                    return _deny("Blocked by harness-guard: nested eval wrapper around delivery command is prohibited (fail-closed).")
+                if _depth < 4:
+                    sub_verdict = check_shell_command({"CommandLine": inner_eval}, cur_cwd_str, policy, _depth=_depth + 1)
+                    if sub_verdict.get("decision") == "deny":
+                        return sub_verdict
+
+        if exe_low == "xargs" and _text_looks_like_delivery(" ".join(rest)):
+            if pm_cfg or "pre_mr_override.py" in " ".join(rest):
+                return _deny("Blocked by harness-guard: indirect delivery or override call via `xargs` is prohibited (fail-closed).")
+
+        if (PYTHON_EXE_RE.match(exe_low) or exe_low in ("perl", "ruby", "node")) and any(f in rest for f in ("-c", "-e")):
+            joined_rest = " ".join(rest)
+            if _text_looks_like_delivery(joined_rest) and (pm_cfg or "pre_mr_override" in joined_rest):
+                return _deny("Blocked by harness-guard: inline interpreter delivery or override call (`-c`/`-e`) is prohibited (fail-closed).")
+
+        if exe_low == "git":
+            if _is_mutating_git_hooks_path_config(rest):
+                return _deny(
+                    "Blocked by harness-guard: mutating or unsetting `core.hooksPath` via `git config` is prohibited (fail-closed); "
+                    "maintain Git hooks configuration from a human terminal."
+                )
+            if pm_cfg:
+                try:
+                    denied_push = _check_git_push_pre_mr(rest, cur_cwd_str, pm_cfg, home, env_vars=env_vars)
+                except DeliveryGateInternalError:
+                    raise
+                except Exception as exc:
+                    raise DeliveryGateInternalError(f"git push delivery gate failed: {type(exc).__name__}: {exc}") from exc
+                if denied_push is not None:
+                    return denied_push
 
         for rule in build_rules:
             bare_exe = str(rule.get("bare_exe") or "").strip()
@@ -1799,8 +3722,8 @@ def check_shell_command(args: dict[str, Any], cwd: str, policy: dict[str, Any]) 
                     reason = str(rule.get("reason") or f"Blocked command `{target_exe}` by harness-policy.json.")
                     return _deny(f"Blocked by harness-guard: {reason}")
 
-        if wb_cfg and exe_name.lower() in OBSIDIAN_CLI_BINS:
-            denied = _check_obsidian_cli_cross_write(rest, eff_cwd, wb_cfg, env_vars, home)
+        if wb_cfg and exe_low in OBSIDIAN_CLI_BINS:
+            denied = _check_obsidian_cli_cross_write(rest, cur_cwd_str, wb_cfg, env_vars, home)
             if denied is not None:
                 return denied
 
@@ -1809,8 +3732,6 @@ def check_shell_command(args: dict[str, Any], cwd: str, policy: dict[str, Any]) 
 
 def evaluate(raw: str, policy: dict[str, Any] | None = None) -> dict[str, str]:
     if os.environ.get("AGY_READONLY_REVIEW", "0") == "1":
-        return _allow()
-    if os.environ.get("HARNESS_GUARD_BYPASS", "0") == "1":
         return _allow()
     if not raw or not raw.strip():
         return _allow()
@@ -2063,8 +3984,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         res = evaluate(raw)
-    except Exception:
-        res = _allow()
+    except DeliveryGateInternalError as exc:
+        res = _deny(f"Blocked by harness-guard (fail-closed): {exc}")
+    except Exception as exc:
+        if _raw_payload_looks_like_delivery(raw):
+            res = _deny(f"Blocked by harness-guard (fail-closed delivery error): {type(exc).__name__}: {exc}")
+        else:
+            res = _allow()
     sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
     return 0
 

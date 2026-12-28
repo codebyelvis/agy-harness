@@ -403,6 +403,7 @@ def install(args: argparse.Namespace) -> list[str]:
         (REPO_ROOT / "hooks" / "readonly-review-guard.sh", home / ".gemini" / "config" / "hooks" / "readonly-review-guard.sh", True),
         (REPO_ROOT / "bin" / "agy-readonly-review", home / ".gemini" / "antigravity-cli" / "bin" / "agy-readonly-review", True),
         (REPO_ROOT / "hooks" / "harness-guard.py", home / ".gemini" / "harness" / "hooks" / "harness-guard.py", True),
+        (REPO_ROOT / "hooks" / "git-pre-push-guard.py", home / ".gemini" / "harness" / "hooks" / "git-pre-push-guard.py", True),
         (REPO_ROOT / "docs" / "rules-reference.md", home / ".gemini" / "harness" / "docs" / "rules-reference.md", False),
         (REPO_ROOT / "docs" / "architecture.md", home / ".gemini" / "harness" / "docs" / "architecture.md", False),
         (REPO_ROOT / "scripts" / "check_harness.py", home / ".gemini" / "harness" / "scripts" / "check_harness.py", True),
@@ -410,6 +411,7 @@ def install(args: argparse.Namespace) -> list[str]:
         (REPO_ROOT / "scripts" / "set_session_title.py", home / ".gemini" / "harness" / "scripts" / "set_session_title.py", True),
         (REPO_ROOT / "scripts" / "contract_test_router.py", home / ".gemini" / "harness" / "scripts" / "contract_test_router.py", True),
         (REPO_ROOT / "scripts" / "mr_quality_baseline.py", home / ".gemini" / "harness" / "scripts" / "mr_quality_baseline.py", True),
+        (REPO_ROOT / "scripts" / "pre_mr_override.py", home / ".gemini" / "harness" / "scripts" / "pre_mr_override.py", True),
     ]
     for src, dst, is_exec in managed_files:
         _deploy_file(

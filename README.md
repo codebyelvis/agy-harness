@@ -11,7 +11,7 @@
 - **L1 极简宪法与硬字节门禁**：[templates/GEMINI.md](templates/GEMINI.md) 常驻规则由 `check_harness.py` 强制限制在 `≤ 3,500 B`（当前模板约 `3.0 KB`），同错出现两次即下沉为代码/单测/L0 Hook，杜绝 Markdown 规则膨胀。
 - **L0 机械门禁与只读审查沙箱**：
   - [bin/agy-readonly-review](bin/agy-readonly-review) + [hooks/readonly-review-guard.sh](hooks/readonly-review-guard.sh) + [agents/readonly-reviewer.md](agents/readonly-reviewer.md)：内置 `PINNED_SHA256` 完整性校验、工作区防阴影扫描、默认拒绝工具白名单、`Untrusted Data Boundary` 防 Prompt 注入、`models.json` 实时热加载与限流自动 `fallback`。
-  - [hooks/harness-guard.py](hooks/harness-guard.py)：覆盖 `PreToolUse` + 扁平 `Stop`（`--event stop`）双事件——内置 `scope-locks/` 全套防绕过保护与“悬空冒号 `NO_TOOL_CALL` 空返回”单次续写守卫（`128 KB` 截尾、`USER_INPUT` 轮次隔离、`transcript_full.jsonl` 回查、`continuationActive=False` 防死循环），并通过 `harness-policy.json` 按需启用受保护仓库禁写（默认含 `openspec/**`）、知识库防跨写、构建工具基线与废弃命令拦截。
+  - [hooks/harness-guard.py](hooks/harness-guard.py) + [hooks/git-pre-push-guard.py](hooks/git-pre-push-guard.py) + [scripts/pre_mr_override.py](scripts/pre_mr_override.py)：覆盖 `PreToolUse`、Git 原生 `pre-push` 与扁平 `Stop`（`--event stop`）——内置 `scope-locks/`、`approvals/`、`keys/` 与 `pre-push` 防篡改保护及“悬空冒号 `NO_TOOL_CALL`”单次续写守卫，并通过 `harness-policy.json` 按需启用受保护仓库禁写、知识库防跨写、构建工具基线、废弃命令拦截与**全入口 `pre_mr_receipt_gate` 交付门禁**（6 元组正式异构双路收据校验、v3 跨 HEAD FAIL 账本、已过 `pre-mr PASS` 大单直通不二次卡行数、以及 Ed25519 同提交 SHA 15 分钟交付链紧急审批）。
 - **5 槽位正交核心 Skill（按需加载）**：
   - [`autoloop`](skills/autoloop/SKILL.md)：一键需求到验收全自动闭环（内置 `Bias-to-Execute` 与 5 条硬红线，与 [`openspec-change-gate`](https://github.com/codebyelvis/openspec-change-gate) 的双路盲审 + 对抗 Arbiter `pre-mr` 及 8 项条件猎杀透镜无缝衔接）。
   - **Track 3 变更门禁（二选一互斥）**：推荐通过 `install.py --openspec-repo <path>` 以干净 4 项软链包装挂载完整 [`openspec-change-gate`](https://github.com/codebyelvis/openspec-change-gate) v2.0（写码前独立只读 Proposal Review、Pre-Mortem、持久契约树与批内 RED→GREEN）；未克隆外部仓库时默认开箱挂载内置轻量 [`spec-lite`](skills/spec-lite/SKILL.md)（Anchor-at-Ends 四硬锚点对齐）。
@@ -41,7 +41,8 @@ agy-harness/
 │   └── agy-readonly-review           # 受控无头只读审查启动器
 ├── hooks/
 │   ├── readonly-review-guard.sh      # 默认拒绝白名单 Hook
-│   └── harness-guard.py              # 策略驱动 L0 PreToolUse + Stop 机械门禁
+│   ├── harness-guard.py              # 策略驱动 L0 PreToolUse + Stop 全入口交付门禁
+│   └── git-pre-push-guard.py         # 复用 L0 门禁逻辑的 Git 原生 pre-push Hook 引擎
 ├── skills/
 │   ├── autoloop/SKILL.md
 │   ├── spec-lite/SKILL.md            # Track 3 独立轻量回退（可通过 --openspec-repo 切换完整版）
@@ -58,6 +59,7 @@ agy-harness/
 │   ├── install.py                    # 一键安装/刷新工具（不覆盖已有私有配置）
 │   ├── check_harness.py              # 机械门禁与字节预算自检
 │   ├── check_privacy.py              # 公共仓防隐私/内网泄露扫描
+│   ├── pre_mr_override.py            # Ed25519 签名同提交 SHA 交付链紧急审批 CLI
 │   └── ablation_bench.py             # 三臂规则消融基准测试
 └── tests/
     └── test_harness.py               # 全量行为与端到端安装测试
