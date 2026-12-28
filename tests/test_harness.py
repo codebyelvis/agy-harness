@@ -1025,14 +1025,14 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_home = root / "home"
-            mock_repo = root / "openspec-superpower-change"
+            mock_repo = root / "openspec-change-gate"
             (mock_repo / "references").mkdir(parents=True)
             (mock_repo / "scripts").mkdir(parents=True)
             (mock_repo / "templates").mkdir(parents=True)
             (mock_repo / "tests").mkdir(parents=True)
             (mock_repo / ".git").mkdir(parents=True)
             (mock_repo / "SKILL.md").write_text(
-                "---\nname: openspec-superpower-change\ndescription: Track 3 change gate.\n---\n\n# Gate\n",
+                "---\nname: openspec-change-gate\ndescription: Track 3 change gate.\n---\n\n# Gate\n",
                 encoding="utf-8",
             )
             (mock_repo / "references" / "autoloop-review-hunt.md").write_text("# Hunt\n", encoding="utf-8")
@@ -1045,13 +1045,16 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
                 self.assertEqual(inst_mod.main(["--home", str(fake_home), "--mode", "symlink"]), 0)
             self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "spec-lite").exists())
 
-            # Pre-seed stale extra entries inside wrapper_dir to verify pruning leaves exact 4 entries
-            wrapper = fake_home / ".gemini" / "harness" / "skills" / "openspec-superpower-change"
+            # Pre-seed stale extra entries inside wrapper_dir AND legacy openspec-superpower-change link
+            wrapper = fake_home / ".gemini" / "harness" / "skills" / "openspec-change-gate"
             (wrapper / ".git").mkdir(parents=True)
             (wrapper / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
             (wrapper / "stale.txt").write_text("old\n", encoding="utf-8")
+            legacy_wrapper = fake_home / ".gemini" / "harness" / "skills" / "openspec-superpower-change"
+            legacy_wrapper.mkdir(parents=True)
+            (fake_home / ".gemini" / "config" / "skills" / "openspec-superpower-change").symlink_to(legacy_wrapper)
 
-            # Upgrading with --openspec-repo cleanly switches Track-3 gate and prunes wrapper extras
+            # Upgrading with --openspec-repo cleanly switches Track-3 gate, detaches legacy name, and prunes extras
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(
                     inst_mod.main(
@@ -1066,17 +1069,19 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
             )
             self.assertFalse((fake_home / ".gemini" / "config" / "skills" / "spec-lite").exists())
             self.assertFalse((fake_home / ".gemini" / "antigravity-cli" / "skills" / "spec-lite").exists())
+            self.assertFalse((fake_home / ".gemini" / "config" / "skills" / "openspec-superpower-change").exists())
+            self.assertFalse(legacy_wrapper.exists())
             self.assertTrue((fake_home / ".gemini" / "harness" / "autoloop" / "pre_mr_review.py").is_symlink())
             self.assertTrue((fake_home / ".gemini" / "harness" / "autoloop" / "review-hunt.md").is_symlink())
 
             errs, _ = chk_mod.check_runtime_home(fake_home)
             self.assertEqual(errs, [], f"Unexpected --openspec-repo runtime errors: {errs}")
 
-            # Bare refresh without --openspec-repo preserves active openspec-superpower-change without mounting spec-lite
+            # Bare refresh without --openspec-repo preserves active openspec-change-gate without mounting spec-lite
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(inst_mod.main(["--home", str(fake_home), "--mode", "symlink"]), 0)
             self.assertFalse((fake_home / ".gemini" / "config" / "skills" / "spec-lite").exists())
-            self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "openspec-superpower-change").exists())
+            self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "openspec-change-gate").exists())
             errs_refresh, _ = chk_mod.check_runtime_home(fake_home)
             self.assertEqual(errs_refresh, [], f"Bare refresh after --openspec-repo failed: {errs_refresh}")
 
@@ -1093,13 +1098,13 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
             self.assertTrue(copied_hunt.is_file() and not copied_hunt.is_symlink())
             self.assertEqual(chk_mod.check_runtime_home(copy_home)[0], [])
 
-            # Explicit --use-spec-lite cleanly switches back and detaches openspec-superpower-change
+            # Explicit --use-spec-lite cleanly switches back and detaches openspec-change-gate
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(inst_mod.main(["--home", str(fake_home), "--mode", "symlink", "--use-spec-lite"]), 0)
             self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "spec-lite").exists())
-            self.assertFalse((fake_home / ".gemini" / "config" / "skills" / "openspec-superpower-change").exists())
+            self.assertFalse((fake_home / ".gemini" / "config" / "skills" / "openspec-change-gate").exists())
             self.assertFalse(
-                (fake_home / ".gemini" / "antigravity-cli" / "skills" / "openspec-superpower-change").exists()
+                (fake_home / ".gemini" / "antigravity-cli" / "skills" / "openspec-change-gate").exists()
             )
             self.assertEqual(chk_mod.check_runtime_home(fake_home)[0], [])
 
@@ -1112,7 +1117,7 @@ class ReadonlyLauncherAndInstallTests(unittest.TestCase):
             # Cross-root mismatch (openspec in config/skills, spec-lite in antigravity-cli/skills) must fail check
             cfg_spec = fake_home / ".gemini" / "config" / "skills" / "spec-lite"
             cfg_spec.unlink()
-            (fake_home / ".gemini" / "config" / "skills" / "openspec-superpower-change").symlink_to(wrapper)
+            (fake_home / ".gemini" / "config" / "skills" / "openspec-change-gate").symlink_to(wrapper)
             errs_cross, _ = chk_mod.check_runtime_home(fake_home)
             self.assertTrue(any("Inconsistent Track-3" in e for e in errs_cross), errs_cross)
 

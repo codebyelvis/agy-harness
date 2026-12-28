@@ -35,7 +35,7 @@ Author: elvis
 <a id="autoloop"></a>
 ## 独立 `/autoloop` 闭环细则与 `/swarm` 选型
 
-- 控制脚本：`~/.gemini/harness/autoloop/autoloop_ctl.py`（推荐复用 [`codebyelvis/openspec-superpower-change`](https://github.com/codebyelvis/openspec-superpower-change) 的单源脚本）；模型路由：`~/.gemini/harness/config/models.json`。
+- 控制脚本：`~/.gemini/harness/autoloop/autoloop_ctl.py`（推荐复用 [`codebyelvis/openspec-change-gate`](https://github.com/codebyelvis/openspec-change-gate) 的单源脚本）；模型路由：`~/.gemini/harness/config/models.json`。
 - 显式触发 `/autoloop` 时，首步必须执行 `python3 ~/.gemini/harness/autoloop/autoloop_ctl.py match --cwd "$TARGET_CWD"`；`match` 自动跳过超期（默认 `>7d`）或 `verify_cmd` 目录已失效的 `skipped_stale` 旧单，无关旧单静默忽略不弹窗；上一轮已有推荐方案时零参数 `/autoloop` 默认直接采纳第 1 推荐方案落盘 `init-req`（默认选择记入 `--assumptions`）并连续推进至 `PASS` 或 ≤2 轮熔断，仅在命中 5 条硬确认红线（零上下文、外部/不可逆副作用、受保护客户端/扩权、不可逆契约分叉、熔断或静态 `deny`）时暂停确认。
 - 二次代码修复前必须执行一句 `Attack the Premise`（直面并验证首轮修复暗含的共享前提）；连续两次相同 `failure_signature` 立即熔断停机并汇报。
 - **模型档位推荐基准**（实际运行以 `models.json` 实时配置为准）：
@@ -49,11 +49,11 @@ Author: elvis
   - **跨多模块大改造（单窗口易爆或串行过慢）**：走 AGY 原生 `/swarm`，由 Coordinator 按目录/模块切分互不重叠的 `workspace:"share"` Worker 并发推进，并固定搭配 1 名独立 `@verifier` 执行测试与 `agy-readonly-review` 终验。
 
 <a id="openspec"></a>
-## 重变更门禁（`openspec-superpower-change` v2.0 与独立回退 `spec-lite`）
+## 重变更门禁（`openspec-change-gate` v2.0 与独立回退 `spec-lite`）
 
 - **适用触发**：涉及新功能、公共 API、数据库 Schema、数据生命周期、状态机、安全权限、跨模块重型变更或显式要求“写 spec / 先对齐方案”时，走 Track 3 变更门禁（普通日常问答、局部 Bug 修复与常规实现不触发）。
-- **推荐挂载方式（推荐）**：通过 `python3 scripts/install.py --openspec-repo <path-to-openspec-superpower-change>` 创建干净的 4 项软链包装目录（仅暴露 `SKILL.md` / `references` / `scripts` / `templates`，隔离仓库内 `.git`、`tests/`、`distribution/` 与嵌套 `skills/`，并同步部署 `/autoloop` 脚本与 `review-hunt.md`）挂载完整的 `openspec-superpower-change` v2.0（含写码前独立只读 Proposal Review、失败路径 Pre-Mortem、持久 `openspec/specs/` 契约树与批内 `RED → GREEN` 纪律），并自动卸载重叠的 `spec-lite` 软链；后续常规无参运行 `install.py` 刷新时会保持既有挂载不变，如需切回独立轻量版则传 `--use-spec-lite`。
-- **独立回退模式**：未克隆外部 `openspec-superpower-change` 仓库时，`agy-harness` 默认内置并挂载轻量 `spec-lite`（保留 `Anchor-at-Ends, Free-in-Middle`、大白话复述、状态流转反例前置与单页四硬锚点契约），开箱可独立运行并通过 `check_harness.py`。
+- **推荐挂载方式（推荐）**：通过 `python3 scripts/install.py --openspec-repo <path-to-openspec-change-gate>` 创建干净的 4 项软链包装目录（仅暴露 `SKILL.md` / `references` / `scripts` / `templates`，隔离仓库内 `.git`、`tests/`、`distribution/` 与嵌套 `skills/`，并同步部署 `/autoloop` 脚本与 `review-hunt.md`）挂载完整的 `openspec-change-gate` v2.0（含写码前独立只读 Proposal Review、失败路径 Pre-Mortem、持久 `openspec/specs/` 契约树与批内 `RED → GREEN` 纪律），并自动卸载重叠的 `spec-lite` 软链；后续常规无参运行 `install.py` 刷新时会保持既有挂载不变，如需切回独立轻量版则传 `--use-spec-lite`。
+- **独立回退模式**：未克隆外部 `openspec-change-gate` 仓库时，`agy-harness` 默认内置并挂载轻量 `spec-lite`（保留 `Anchor-at-Ends, Free-in-Middle`、大白话复述、状态流转反例前置与单页四硬锚点契约），开箱可独立运行并通过 `check_harness.py`。
 - **受保护业务仓分流与原型验证**：受 `harness-policy.json` 中 `protected_repos`（默认含 `forbidden_dirs: ["openspec"]`）保护的业务仓，L0 守卫会机械拦截向仓库内写入 `openspec/**` 过程文档；提案应落盘至对应外部工作台（如 `specs/<change-id>/` 或 `docs/req/`），写码前同样执行独立只读 Proposal Review。纸面难定胜负的技术分歧可先用 `deep-probe` 的 `spike` 模式在隔离目录跑原型验证。
 
 <a id="sim"></a>

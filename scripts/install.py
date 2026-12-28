@@ -240,9 +240,16 @@ def _deploy_openspec_wrapper(
             f"Invalid --openspec-repo ({repo_root}): missing required entries: {', '.join(missing)}"
         )
 
-    wrapper_dir = home / ".gemini" / "harness" / "skills" / "openspec-superpower-change"
+    wrapper_dir = home / ".gemini" / "harness" / "skills" / "openspec-change-gate"
     if wrapper_dir.exists() and repo_root == wrapper_dir.resolve():
         raise SystemExit(f"Invalid --openspec-repo: cannot point directly at wrapper directory ({wrapper_dir})")
+
+    _detach_skill_path(
+        home / ".gemini" / "harness" / "skills" / "openspec-superpower-change",
+        reason="renamed to openspec-change-gate",
+        dry_run=dry_run,
+        actions=actions,
+    )
 
     if not dry_run:
         if wrapper_dir.is_symlink():
@@ -277,7 +284,7 @@ def _deploy_openspec_wrapper(
     for root in agy_skill_roots:
         _deploy_dir_link(
             wrapper_dir if not dry_run else repo_root,
-            root / "openspec-superpower-change",
+            root / "openspec-change-gate",
             mode="symlink",
             overwrite=True,
             dry_run=dry_run,
@@ -285,7 +292,13 @@ def _deploy_openspec_wrapper(
         )
         _detach_skill_path(
             root / "spec-lite",
-            reason="superseded by openspec-superpower-change",
+            reason="superseded by openspec-change-gate",
+            dry_run=dry_run,
+            actions=actions,
+        )
+        _detach_skill_path(
+            root / "openspec-superpower-change",
+            reason="renamed to openspec-change-gate",
             dry_run=dry_run,
             actions=actions,
         )
@@ -420,12 +433,12 @@ def install(args: argparse.Namespace) -> list[str]:
     if openspec_repo_arg and use_spec_lite:
         raise SystemExit("Cannot combine --openspec-repo and --use-spec-lite")
 
-    existing_openspec_wrapper = harness_skills / "openspec-superpower-change"
+    existing_openspec_wrapper = harness_skills / "openspec-change-gate"
     keep_existing_openspec = (
         not openspec_repo_arg
         and not use_spec_lite
         and (existing_openspec_wrapper / "SKILL.md").is_file()
-        and any((r / "openspec-superpower-change").exists() for r in agy_skill_roots)
+        and any((r / "openspec-change-gate").exists() for r in agy_skill_roots)
     )
     use_openspec_track3 = bool(openspec_repo_arg) or keep_existing_openspec
 
@@ -458,7 +471,7 @@ def install(args: argparse.Namespace) -> list[str]:
         for root in agy_skill_roots:
             _deploy_dir_link(
                 existing_openspec_wrapper,
-                root / "openspec-superpower-change",
+                root / "openspec-change-gate",
                 mode="symlink",
                 overwrite=True,
                 dry_run=dry_run,
@@ -466,12 +479,24 @@ def install(args: argparse.Namespace) -> list[str]:
             )
             _detach_skill_path(
                 root / "spec-lite",
-                reason="preserved active openspec-superpower-change mount",
+                reason="preserved active openspec-change-gate mount",
+                dry_run=dry_run,
+                actions=actions,
+            )
+            _detach_skill_path(
+                root / "openspec-superpower-change",
+                reason="renamed to openspec-change-gate",
                 dry_run=dry_run,
                 actions=actions,
             )
     else:
         for root in agy_skill_roots:
+            _detach_skill_path(
+                root / "openspec-change-gate",
+                reason="switched to standalone spec-lite",
+                dry_run=dry_run,
+                actions=actions,
+            )
             _detach_skill_path(
                 root / "openspec-superpower-change",
                 reason="switched to standalone spec-lite",
@@ -512,12 +537,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--openspec-repo",
         default=None,
-        help="Optional local path to codebyelvis/openspec-superpower-change to mount as clean 4-entry wrapper (replaces spec-lite in AGY discovery roots)",
+        help="Optional local path to codebyelvis/openspec-change-gate to mount as clean 4-entry wrapper (replaces spec-lite in AGY discovery roots)",
     )
     ap.add_argument(
         "--use-spec-lite",
         action="store_true",
-        help="Explicitly switch Track-3 change gate back to built-in standalone spec-lite (detaches openspec-superpower-change links)",
+        help="Explicitly switch Track-3 change gate back to built-in standalone spec-lite (detaches openspec-change-gate links)",
     )
     ap.add_argument(
         "--link-agents-shared",

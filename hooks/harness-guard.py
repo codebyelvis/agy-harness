@@ -93,11 +93,11 @@ PROTECTED_AUTOLOOP_SUBDIRS = ("scope-locks", "approvals")
 AUTOLOOP_ANCESTOR_MUTATE_EXES = frozenset({"rm", "mv", "rmdir"})
 TRUSTED_AUTOLOOP_CTL_REL_PATHS = (
     (".gemini", "harness", "autoloop", "autoloop_ctl.py"),
-    (".gemini", "config", "skills", "openspec-superpower-change", "scripts", "autoloop_ctl.py"),
-    (".gemini", "antigravity-cli", "skills", "openspec-superpower-change", "scripts", "autoloop_ctl.py"),
-    (".codex", "skills", "openspec-superpower-change", "scripts", "autoloop_ctl.py"),
-    (".pi", "agent", "skills", "openspec-superpower-change", "scripts", "autoloop_ctl.py"),
-    (".agents", "skills", "openspec-superpower-change", "scripts", "autoloop_ctl.py"),
+    (".gemini", "config", "skills", "openspec-change-gate", "scripts", "autoloop_ctl.py"),
+    (".gemini", "antigravity-cli", "skills", "openspec-change-gate", "scripts", "autoloop_ctl.py"),
+    (".codex", "skills", "openspec-change-gate", "scripts", "autoloop_ctl.py"),
+    (".pi", "agent", "skills", "openspec-change-gate", "scripts", "autoloop_ctl.py"),
+    (".agents", "skills", "openspec-change-gate", "scripts", "autoloop_ctl.py"),
 )
 UNTRUSTED_TEMP_PREFIXES = (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"), Path("/dev/shm"))
 

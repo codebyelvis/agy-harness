@@ -183,6 +183,15 @@ Author: elvis
       "observed": "fixed: verified via check_harness.py --repo-check, isolated install tests (standalone and --openspec-repo), and comprehensive Stop/protected_repos unit tests.",
       "outcome": "fixed",
       "ablation_ref": ""
+    },
+    {
+      "date": "2026-12-25",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Migrated Track-3 change-gate identity from openspec-superpower-change to openspec-change-gate across install.py (auto-detaching legacy wrapper/links), check_harness.py (adding openspec-superpower-change to RETIRED_SKILLS), harness-guard.py TRUSTED_AUTOLOOP_CTL_REL_PATHS, templates, docs, and tests.",
+      "predicted": "check_harness.py --repo-check, check_privacy.py, full unittest suite, and live install.py --openspec-repo + check_harness.py pass with zero errors and zero legacy skill residue.",
+      "observed": "fixed: agy-harness --repo-check, check_privacy.py (0 findings), 22/22 unittest, live ~/.gemini/harness/scripts/check_harness.py (0 errors, 0 warnings), and dual-parser validate_core_gates.py on mounted openspec-change-gate all PASS.",
+      "outcome": "fixed",
+      "ablation_ref": ""
     }
   ]
 }

@@ -13,8 +13,8 @@
   - [bin/agy-readonly-review](bin/agy-readonly-review) + [hooks/readonly-review-guard.sh](hooks/readonly-review-guard.sh) + [agents/readonly-reviewer.md](agents/readonly-reviewer.md)：内置 `PINNED_SHA256` 完整性校验、工作区防阴影扫描、默认拒绝工具白名单、`Untrusted Data Boundary` 防 Prompt 注入、`models.json` 实时热加载与限流自动 `fallback`。
   - [hooks/harness-guard.py](hooks/harness-guard.py)：覆盖 `PreToolUse` + 扁平 `Stop`（`--event stop`）双事件——内置 `scope-locks/` 全套防绕过保护与“悬空冒号 `NO_TOOL_CALL` 空返回”单次续写守卫（`128 KB` 截尾、`USER_INPUT` 轮次隔离、`transcript_full.jsonl` 回查、`continuationActive=False` 防死循环），并通过 `harness-policy.json` 按需启用受保护仓库禁写（默认含 `openspec/**`）、知识库防跨写、构建工具基线与废弃命令拦截。
 - **5 槽位正交核心 Skill（按需加载）**：
-  - [`autoloop`](skills/autoloop/SKILL.md)：一键需求到验收全自动闭环（内置 `Bias-to-Execute` 与 5 条硬红线，与 [`openspec-superpower-change`](https://github.com/codebyelvis/openspec-superpower-change) 的双路盲审 + 对抗 Arbiter `pre-mr` 及 8 项条件猎杀透镜无缝衔接）。
-  - **Track 3 变更门禁（二选一互斥）**：推荐通过 `install.py --openspec-repo <path>` 以干净 4 项软链包装挂载完整 [`openspec-superpower-change`](https://github.com/codebyelvis/openspec-superpower-change) v2.0（写码前独立只读 Proposal Review、Pre-Mortem、持久契约树与批内 RED→GREEN）；未克隆外部仓库时默认开箱挂载内置轻量 [`spec-lite`](skills/spec-lite/SKILL.md)（Anchor-at-Ends 四硬锚点对齐）。
+  - [`autoloop`](skills/autoloop/SKILL.md)：一键需求到验收全自动闭环（内置 `Bias-to-Execute` 与 5 条硬红线，与 [`openspec-change-gate`](https://github.com/codebyelvis/openspec-change-gate) 的双路盲审 + 对抗 Arbiter `pre-mr` 及 8 项条件猎杀透镜无缝衔接）。
+  - **Track 3 变更门禁（二选一互斥）**：推荐通过 `install.py --openspec-repo <path>` 以干净 4 项软链包装挂载完整 [`openspec-change-gate`](https://github.com/codebyelvis/openspec-change-gate) v2.0（写码前独立只读 Proposal Review、Pre-Mortem、持久契约树与批内 RED→GREEN）；未克隆外部仓库时默认开箱挂载内置轻量 [`spec-lite`](skills/spec-lite/SKILL.md)（Anchor-at-Ends 四硬锚点对齐）。
   - [`deep-probe`](skills/deep-probe/SKILL.md)：面向前沿模型的 4 种高杠杆进攻模式（`reframe` / `state-adversary` / `spike & metric-loop` + `/goal` 模板 / `debt-purge`）。
   - [`deep-research`](skills/deep-research/SKILL.md)：改编自 Google Gemini `demolab` v1.0.0 的简体中文并行一手深研工作流（3~5 正交视角、8~12 步硬预算、一手源强核、终止掉队慢任务）。
   - [`handoff-new-window`](skills/handoff-new-window/SKILL.md)：极简跨窗接力（含分支/`HEAD`/SHA-256 写归属避让）与 `extract_session_tail.py` 零爆窗崩溃/配额抢救。
@@ -92,13 +92,13 @@ python3 scripts/install.py --dry-run
 python3 scripts/install.py
 ```
 
-如需同时挂载完整 [`openspec-superpower-change`](https://github.com/codebyelvis/openspec-superpower-change) v2.0（创建干净 4 项软链包装、自动卸下重叠 `spec-lite` 并部署 `/autoloop` 脚本与 `review-hunt.md`）、生成可选 L0 策略模板，并将 `deep-research` 同步挂载至 `~/.agents/skills/`：
+如需同时挂载完整 [`openspec-change-gate`](https://github.com/codebyelvis/openspec-change-gate) v2.0（创建干净 4 项软链包装、自动卸下重叠 `spec-lite` 并部署 `/autoloop` 脚本与 `review-hunt.md`）、生成可选 L0 策略模板，并将 `deep-research` 同步挂载至 `~/.agents/skills/`：
 
 ```bash
-python3 scripts/install.py --openspec-repo ../openspec-superpower-change --with-policy --link-agents-shared
+python3 scripts/install.py --openspec-repo ../openspec-change-gate --with-policy --link-agents-shared
 ```
 
-（后续无参运行 `python3 scripts/install.py` 刷新会自动保留已挂载的 `openspec-superpower-change`；如需显式切回独立轻量 `spec-lite`，执行 `python3 scripts/install.py --use-spec-lite`。）
+（后续无参运行 `python3 scripts/install.py` 刷新会自动保留已挂载的 `openspec-change-gate`；如需显式切回独立轻量 `spec-lite`，执行 `python3 scripts/install.py --use-spec-lite`。）
 
 部署完成后验证本机运行态门禁：
 
@@ -135,7 +135,7 @@ python3 scripts/check_harness.py
 本项目综合实践并融合了社区与一线工程体系的关键思想：
 
 - **Philipp Schmid / Google Gemini**：极简用户级上下文工程、长任务监控与 `~500k` 输出限流、[`google-gemini/demolab`](https://github.com/google-gemini/demolab) `deep-research` 并行一手深研工作流（Apache-2.0）、`Untrusted Data Boundary` 防注入边界、单指标 `Optimization Loop` 与 `/swarm` 异构 `@verifier` 范式。
-- **OpenSpec & Superpowers**：契约驱动变更门禁与 `/autoloop` 机械闭环引擎（配套实现见 [`codebyelvis/openspec-superpower-change`](https://github.com/codebyelvis/openspec-superpower-change)）。
+- **OpenSpec**：契约驱动变更门禁与 `/autoloop` 机械闭环引擎（配套实现见 [`codebyelvis/openspec-change-gate`](https://github.com/codebyelvis/openspec-change-gate)）。
 
 ## License
 

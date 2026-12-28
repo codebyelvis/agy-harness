@@ -7,7 +7,7 @@ Supports two modes:
    - L1 GEMINI.md byte budget hard ceiling (<= 3,500 bytes, zero retired residue).
    - L0 hooks.json integrity (readonly-review-guard + harness-guard PreToolUse & flat Stop active) & agy-readonly-review SHA-256 check.
    - models.json well-formed model spec validation.
-   - AGY skill discovery directories clean: 4 base core skills + 1 Track-3 change gate (`openspec-superpower-change` recommended or standalone `spec-lite`), no dangling symlinks.
+   - AGY skill discovery directories clean: 4 base core skills + 1 Track-3 change gate (`openspec-change-gate` recommended or standalone `spec-lite`), no dangling symlinks.
 2. Repository check (`--repo-check`):
    - Validates this repository's shipped templates, models.json, hooks.example.json, PINNED_SHA256 consistency,
      hook permissions, and all 5 bundled SKILL.md frontmatters without touching $HOME.
@@ -35,7 +35,7 @@ BASE_CORE_SKILLS = (
     "handoff-new-window",
 )
 TRACK3_GATE_SKILLS = (
-    "openspec-superpower-change",
+    "openspec-change-gate",
     "spec-lite",
 )
 REQUIRED_CORE_SKILLS = (
@@ -55,6 +55,7 @@ RETIRED_SKILLS = frozenset({
     "codex-brief-antigravity-review",
     "gemini-pro-speed",
     "grok-cc",
+    "openspec-superpower-change",
 })
 FORBIDDEN_RESIDUE = (
     "CROSS_CLI_GOVERNANCE_BEGIN",
@@ -438,7 +439,7 @@ def check_runtime_home(home: Path) -> tuple[list[str], int]:
         cross_root_track3.update(mounted_track3)
         if not mounted_track3:
             errs.append(
-                f"Missing Track-3 change-gate skill (expected 'openspec-superpower-change' or 'spec-lite') in {root}"
+                f"Missing Track-3 change-gate skill (expected 'openspec-change-gate' or 'spec-lite') in {root}"
             )
         elif len(mounted_track3) > 1:
             errs.append(

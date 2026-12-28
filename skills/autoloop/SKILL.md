@@ -7,7 +7,7 @@ description: 独立的一键式需求到验收全自动闭环（/autoloop）。�
 
 Author: elvis
 
-控制脚本：`CTL="$HOME/.gemini/harness/autoloop/autoloop_ctl.py"`（执行引擎推荐挂载自 [`codebyelvis/openspec-superpower-change`](https://github.com/codebyelvis/openspec-superpower-change)）
+控制脚本：`CTL="$HOME/.gemini/harness/autoloop/autoloop_ctl.py"`（执行引擎推荐挂载自 [`codebyelvis/openspec-change-gate`](https://github.com/codebyelvis/openspec-change-gate)）
 模型路由配置：`~/.gemini/harness/config/models.json`（唯一实时真源，包含 `fast` / `fast_escalated` / `pre_mr` / `fallback` 档位，每次调用热加载）
 
 ## 强制首步门禁

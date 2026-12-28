@@ -43,7 +43,7 @@ flowchart TB
 | Skill | 唯一核心职责 | 典型触发时机 |
 | --- | --- | --- |
 | `autoloop` | 单模块需求到验收全自动闭环（隔离验证 + 单/双路盲审与对抗 Arbiter `pre-mr` + ≤2 轮自动返修） | 日常功能实现、Bug 修复、MR 预审 |
-| `openspec-superpower-change`（推荐） / `spec-lite`（独立回退） | Track 3 重变更对齐与契约门禁（完整版经 `--openspec-repo` 4 项干净软链挂载，提供写码前独立只读 Proposal Review、Pre-Mortem 与批内 RED→GREEN；独立版 `spec-lite` 开箱提供 Anchor-at-Ends 四锚点对齐） | 公共 API、Schema、数据生命周期、状态机、权限安全、跨模块重型变更 |
+| `openspec-change-gate`（推荐） / `spec-lite`（独立回退） | Track 3 重变更对齐与契约门禁（完整版经 `--openspec-repo` 4 项干净软链挂载，提供写码前独立只读 Proposal Review、Pre-Mortem 与批内 RED→GREEN；独立版 `spec-lite` 开箱提供 Anchor-at-Ends 四锚点对齐） | 公共 API、Schema、数据生命周期、状态机、权限安全、跨模块重型变更 |
 | `deep-probe` | 仓库内部深度推演（术语破局、状态机并发反例、`spike & metric-loop` + `/goal` 量化寻优、清债升格测试） | 复杂并发/状态机排障、性能优化、老代码清债 |
 | `deep-research` | 外部多源并行一手深研（3~5 正交视角、8~12 步硬预算、一手源核验、终止掉队、2 句置顶结论 + 未决项） | 技术选型、开源项目/论文/文档多源深度调研 |
 | `handoff-new-window` | 跨窗接力与崩溃/配额抢救（分支/`HEAD`/SHA-256 写归属避让 + `extract_session_tail.py` 零爆窗提取） | 上下文过重切窗、多窗协作、崩溃/429 抢救 |
