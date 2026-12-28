@@ -297,6 +297,15 @@ Author: elvis
       "observed": "fixed: check_privacy.py PASS (0 findings across 39 files), check_harness.py --repo-check PASS (GEMINI.md=3164/3500 B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK), full unittest 28/28 OK (13.831s).",
       "outcome": "fixed",
       "ablation_ref": ""
+    },
+    {
+      "date": "2026-12-28",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Remediated all 6 findings (2 P1 + 3 P2 + 1 advisory) from run-320 pre-mr R3: (1) replaced scalar last_scanned_by_repo skip with bounded per-repo scanned_runs_by_repo (run_num -> max_attempt) + scanned_floor_by_repo (>512 window), attempt-aware PASS_DUAL closure, and out-of-order PASS_DUAL chronological replay so cross-repo/same-repo out-of-order completions, same-run attempt-2+ updates, and abandoned dirs never lose FAIL/PASS state; (2) made forbidden Git security env vars monotonically sticky under unset and ignored unset -f in _update_tracked_shell_env; (3) deferred _is_commit_merged_into_target until after branch/ancestor match & !contains_fix with per-call remote ref SHA cache; (4) propagated eval shell_env mutations back via _out_env (preserving sh -c subshell isolation) and unified glab segment checks inside check_shell_command main loop; (5) split role exit status into ok/missing/nonzero so real non-zero .exit files and missing-arbiter heterogeneous downgrades classify as FAIL rather than LEGACY_INELIGIBLE; (6) added single-lock _try_consume_pre_mr_overrides_atomic and fail-closed return check on _commit_pending_overrides.",
+      "predicted": "check_privacy.py PASS (0 findings/39 files), check_harness.py --repo-check PASS, full unittest 29/29 OK, and official pre-mr R4 returns PASS with 0 blocking findings.",
+      "observed": "fixed: check_privacy.py PASS (0 findings across 39 files), check_harness.py --repo-check PASS (GEMINI.md=3164/3500 B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK), full unittest 29/29 OK (15.653s).",
+      "outcome": "fixed",
+      "ablation_ref": ""
     }
   ]
 }

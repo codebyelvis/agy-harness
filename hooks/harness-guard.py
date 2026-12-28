@@ -1623,14 +1623,21 @@ def _extract_effective_role_models(pre_mr: dict[str, Any], attempt_dir: Path) ->
     }
 
 
-def _role_exit_ok(attempt_dir: Path, role: str) -> bool:
+def _role_exit_status(attempt_dir: Path, role: str) -> str:
+    """Classify `<attempt_dir>/pre-mr/<role>.exit` as 'ok', 'missing', or 'nonzero'."""
     exit_path = attempt_dir / "pre-mr" / f"{role}.exit"
+    if not exit_path.exists() and not exit_path.is_symlink():
+        return "missing"
     if not exit_path.is_file():
-        return False
+        return "nonzero"
     try:
-        return exit_path.read_text(encoding="utf-8").strip() == "0"
+        return "ok" if exit_path.read_text(encoding="utf-8").strip() == "0" else "nonzero"
     except OSError:
-        return False
+        return "nonzero"
+
+
+def _role_exit_ok(attempt_dir: Path, role: str) -> bool:
+    return _role_exit_status(attempt_dir, role) == "ok"
 
 
 def _resolve_repo_identity(repo_cwd: str) -> str:
@@ -2023,18 +2030,22 @@ def _evaluate_historical_pre_mr_run(
         ):
             return "FAIL", f"run-{run_id} dual-arbiter coverage or blocking count did not clear"
         missing_roles = [r for r in ("reviewer_a", "reviewer_b", "arbiter") if not (role_records.get(r) or {}).get("effective")]
-        if not missing_roles:
-            eff_a = role_records["reviewer_a"]["effective"]
-            eff_b = role_records["reviewer_b"]["effective"]
-            cfg_a = role_records["reviewer_a"].get("configured") or ""
-            cfg_b = role_records["reviewer_b"].get("configured") or ""
+        eff_a = (role_records.get("reviewer_a") or {}).get("effective") or ""
+        eff_b = (role_records.get("reviewer_b") or {}).get("effective") or ""
+        if eff_a and eff_b:
+            cfg_a = (role_records.get("reviewer_a") or {}).get("configured") or ""
+            cfg_b = (role_records.get("reviewer_b") or {}).get("configured") or ""
             if cfg_a and cfg_b and _model_family(cfg_a) != _model_family(cfg_b) and _model_family(eff_a) == _model_family(eff_b):
                 return "FAIL", f"run-{run_id} silently degraded heterogeneous dual review ({cfg_a} + {cfg_b} -> {eff_a} + {eff_b})"
+        exit_states = {r: _role_exit_status(attempt_dir, r) for r in ("reviewer_a", "reviewer_b", "arbiter")}
+        nonzero_exits = [r for r, st in exit_states.items() if st == "nonzero"]
+        if nonzero_exits:
+            return "FAIL", f"run-{run_id} role exit non-zero/unreadable: {', '.join(nonzero_exits)}"
+        missing_exits = [r for r, st in exit_states.items() if st == "missing"]
         if cfg.get("require_six_tuple", True):
             if repo_identity and not rec_repo_id:
                 return "LEGACY_INELIGIBLE", f"run-{run_id} legacy PASS lacks repo_identity metadata"
-            bad_exits = [r for r in ("reviewer_a", "reviewer_b", "arbiter") if not _role_exit_ok(attempt_dir, r)]
-            if bad_exits or missing_roles:
+            if missing_exits or missing_roles:
                 return "LEGACY_INELIGIBLE", f"run-{run_id} legacy PASS lacks extended 6-tuple metadata"
         elif missing_roles:
             return "LEGACY_INELIGIBLE", f"run-{run_id} legacy PASS lacks role_models metadata"
@@ -2047,6 +2058,8 @@ def _evaluate_historical_pre_mr_run(
         single_cov = cov.get("single") if isinstance(cov.get("single"), dict) else cov
         if not isinstance(single_cov, dict) or single_cov.get("ok") is not True or single_cov.get("blocking_count", 0) != 0:
             return "FAIL", f"run-{run_id} single-mode coverage or blocking count failed"
+        if _role_exit_status(attempt_dir, "single") == "nonzero":
+            return "FAIL", f"run-{run_id} single role exit non-zero/unreadable"
         if cfg.get("require_six_tuple", True) and repo_identity and not rec_repo_id:
             return "LEGACY_INELIGIBLE", f"run-{run_id} legacy single PASS lacks repo_identity metadata"
         if not any(rec.get("effective") for rec in role_records.values()):
@@ -2060,7 +2073,8 @@ def _read_delivery_state_locked(state_path: Path) -> tuple[dict[str, Any], bool]
     if not state_path.is_file():
         return {
             "schema": "agy-pre-mr-delivery-state/v5",
-            "last_scanned_by_repo": {},
+            "scanned_runs_by_repo": {},
+            "scanned_floor_by_repo": {},
             "unclosed_fails": {},
             "closed_fails": {},
         }, True
@@ -2078,9 +2092,17 @@ def _read_delivery_state_locked(state_path: Path) -> tuple[dict[str, Any], bool]
         and isinstance(raw.get("unclosed_fails"), dict)
         and isinstance(raw.get("closed_fails"), dict)
     ):
-        if not isinstance(raw.get("last_scanned_by_repo"), dict):
-            raw["last_scanned_by_repo"] = {}
-        return raw, False
+        upgraded = False
+        if not isinstance(raw.get("scanned_runs_by_repo"), dict):
+            raw["scanned_runs_by_repo"] = {}
+            upgraded = True
+        if not isinstance(raw.get("scanned_floor_by_repo"), dict):
+            raw["scanned_floor_by_repo"] = {}
+            upgraded = True
+        if "last_scanned_by_repo" in raw:
+            raw.pop("last_scanned_by_repo", None)
+            upgraded = True
+        return raw, upgraded
     if (
         schema in (
             "agy-pre-mr-delivery-state/v2",
@@ -2092,7 +2114,8 @@ def _read_delivery_state_locked(state_path: Path) -> tuple[dict[str, Any], bool]
         existing_closed = raw.get("closed_fails") if isinstance(raw.get("closed_fails"), dict) else {}
         return {
             "schema": "agy-pre-mr-delivery-state/v5",
-            "last_scanned_by_repo": {},
+            "scanned_runs_by_repo": {},
+            "scanned_floor_by_repo": {},
             "unclosed_fails": {},
             "closed_fails": dict(existing_closed),
         }, True
@@ -2132,25 +2155,96 @@ def _reconcile_delivery_state_v3(
             return None
         return {k: v for k, v in entry.items() if k != "updated_at"}
 
+    def _parse_attempt(receipt: dict[str, Any]) -> int:
+        try:
+            return max(1, int(receipt.get("attempt") or 1))
+        except (TypeError, ValueError):
+            return 1
+
+    def _apply_pass_dual_closure(
+        unclosed: dict[str, dict[str, Any]],
+        closed: dict[str, dict[str, Any]],
+        *,
+        run_num: int,
+        rec_attempt: int,
+        rec_sha: str,
+        rec_target: str,
+        rec_branch: str,
+    ) -> bool:
+        to_close: list[str] = []
+        for fkey, fentry in unclosed.items():
+            if not isinstance(fentry, dict):
+                continue
+            if fentry.get("repo_identity") != real_repo_id:
+                continue
+            if _normalize_branch_ref(str(fentry.get("target_branch") or "")) != rec_target:
+                continue
+            f_run = int(fentry.get("run_num", -1))
+            f_att = int(fentry.get("attempt", 1))
+            if (f_run, f_att) >= (run_num, rec_attempt):
+                continue
+            fsha = str(fentry.get("head_sha") or "").strip()
+            fbr = _normalize_branch_ref(str(fentry.get("source_branch") or ""))
+            if not fsha:
+                continue
+            if rec_sha == fsha:
+                to_close.append(fkey)
+            elif rec_branch != "<detached>" and fbr and fbr != "<detached>" and rec_branch == fbr:
+                if _git_is_ancestor_strict(repo_cwd, fsha, rec_sha, timeout=5.0):
+                    to_close.append(fkey)
+        for fkey in to_close:
+            fentry = unclosed.pop(fkey)
+            closed[fkey] = {
+                "repo_identity": fentry.get("repo_identity") or real_repo_id,
+                "source_branch": fentry.get("source_branch") or rec_branch,
+                "target_branch": _normalize_branch_ref(str(fentry.get("target_branch") or rec_target)),
+                "run_num": int(fentry.get("run_num", -1)),
+                "run": str(fentry.get("run") or fentry.get("run_num", "")),
+                "attempt": int(fentry.get("attempt", 1)),
+                "head_sha": str(fentry.get("head_sha") or ""),
+                "merge_base_sha": str(fentry.get("merge_base_sha") or ""),
+                "reason": str(fentry.get("reason") or ""),
+                "closed_by_run": run_num,
+                "closed_by_attempt": rec_attempt,
+                "closed_by_sha": rec_sha,
+                "closed_by_branch": rec_branch,
+                "closed_at": int(time.time()),
+            }
+        return bool(to_close)
+
     lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         persisted, changed = _read_delivery_state_locked(state_path)
         unclosed: dict[str, dict[str, Any]] = persisted["unclosed_fails"]
         closed: dict[str, dict[str, Any]] = persisted["closed_fails"]
-        last_scanned_map: dict[str, int] = persisted.setdefault("last_scanned_by_repo", {})
-        last_scanned = int(last_scanned_map.get(real_repo_id) or 0)
-        max_seen = last_scanned
+        scanned_runs_all: dict[str, dict[str, int]] = persisted.setdefault("scanned_runs_by_repo", {})
+        scanned_floor_all: dict[str, int] = persisted.setdefault("scanned_floor_by_repo", {})
+        repo_scanned = scanned_runs_all.get(real_repo_id)
+        if not isinstance(repo_scanned, dict):
+            repo_scanned = {}
+            scanned_runs_all[real_repo_id] = repo_scanned
+        repo_floor = int(scanned_floor_all.get(real_repo_id) or 0)
+        prior_max_scanned = max((int(k) for k in repo_scanned if str(k).isdigit()), default=repo_floor)
+        min_out_of_order_fail: int | None = None
 
         for run_num, run_dir, receipt, git_meta, att_dir in reversed(runs_desc):
-            if run_num >= 0 and run_num <= last_scanned:
-                continue
-            if run_num > max_seen:
-                max_seen = run_num
+            rec_attempt = _parse_attempt(receipt)
+            if run_num >= 0:
+                if run_num <= repo_floor:
+                    continue
+                if int(repo_scanned.get(str(run_num)) or 0) >= rec_attempt:
+                    continue
             if not isinstance(receipt.get("pre_mr_execution"), dict):
+                if run_num >= 0:
+                    repo_scanned[str(run_num)] = rec_attempt
+                    changed = True
                 continue
             belongs, rec_repo_id = _resolve_run_repo(att_dir, git_meta)
             if not belongs:
+                if run_num >= 0:
+                    repo_scanned[str(run_num)] = rec_attempt
+                    changed = True
                 continue
             rec_sha = str(git_meta.get("head_sha") or "").strip()
             rec_target = _normalize_branch_ref(str(git_meta.get("requested_base_ref") or ""))
@@ -2166,43 +2260,20 @@ def _reconcile_delivery_state_v3(
                 known_rec_repo=rec_repo_id,
             )
             if hist_status in ("PASS_SINGLE", "LEGACY_INELIGIBLE"):
+                if run_num >= 0:
+                    repo_scanned[str(run_num)] = rec_attempt
+                    changed = True
                 continue
             if hist_status == "PASS_DUAL":
-                to_close: list[str] = []
-                for fkey, fentry in unclosed.items():
-                    if not isinstance(fentry, dict):
-                        continue
-                    if fentry.get("repo_identity") != real_repo_id:
-                        continue
-                    if _normalize_branch_ref(str(fentry.get("target_branch") or "")) != rec_target:
-                        continue
-                    if int(fentry.get("run_num", -1)) >= run_num:
-                        continue
-                    fsha = str(fentry.get("head_sha") or "").strip()
-                    fbr = _normalize_branch_ref(str(fentry.get("source_branch") or ""))
-                    if not fsha:
-                        continue
-                    if rec_sha == fsha:
-                        to_close.append(fkey)
-                    elif rec_branch != "<detached>" and fbr and fbr != "<detached>" and rec_branch == fbr:
-                        if _git_is_ancestor_strict(repo_cwd, fsha, rec_sha, timeout=5.0):
-                            to_close.append(fkey)
-                for fkey in to_close:
-                    fentry = unclosed.pop(fkey)
-                    closed[fkey] = {
-                        "repo_identity": fentry.get("repo_identity") or real_repo_id,
-                        "source_branch": fentry.get("source_branch") or rec_branch,
-                        "target_branch": _normalize_branch_ref(str(fentry.get("target_branch") or rec_target)),
-                        "run_num": int(fentry.get("run_num", -1)),
-                        "run": str(fentry.get("run") or fentry.get("run_num", "")),
-                        "head_sha": str(fentry.get("head_sha") or ""),
-                        "merge_base_sha": str(fentry.get("merge_base_sha") or ""),
-                        "reason": str(fentry.get("reason") or ""),
-                        "closed_by_run": run_num,
-                        "closed_by_sha": rec_sha,
-                        "closed_by_branch": rec_branch,
-                        "closed_at": int(time.time()),
-                    }
+                if _apply_pass_dual_closure(
+                    unclosed,
+                    closed,
+                    run_num=run_num,
+                    rec_attempt=rec_attempt,
+                    rec_sha=rec_sha,
+                    rec_target=rec_target,
+                    rec_branch=rec_branch,
+                ):
                     changed = True
             else:
                 fkey = f"{real_repo_id}::{rec_branch}::{rec_target}::{run_num}"
@@ -2218,28 +2289,80 @@ def _reconcile_delivery_state_v3(
                         c_entry.setdefault("merge_base_sha", rec_mb)
                         c_entry.setdefault("reason", diag)
                         changed = True
+                else:
+                    new_entry = {
+                        "repo_identity": real_repo_id,
+                        "source_branch": rec_branch,
+                        "target_branch": rec_target,
+                        "status": "UNCLOSED_FAIL",
+                        "run_num": run_num,
+                        "run": str(receipt.get("run") or run_dir.name),
+                        "attempt": rec_attempt,
+                        "head_sha": rec_sha,
+                        "merge_base_sha": rec_mb,
+                        "reason": diag,
+                        "updated_at": int(time.time()),
+                    }
+                    if _fail_entry_material(unclosed.get(fkey)) != _fail_entry_material(new_entry):
+                        unclosed[fkey] = new_entry
+                        changed = True
+                        if run_num >= 0 and run_num < prior_max_scanned:
+                            if min_out_of_order_fail is None or run_num < min_out_of_order_fail:
+                                min_out_of_order_fail = run_num
+            if run_num >= 0:
+                repo_scanned[str(run_num)] = rec_attempt
+                changed = True
+
+        # If an out-of-order FAIL finished after a newer PASS_DUAL had already been scanned,
+        # replay only newer PASS_DUAL runs for this repo to preserve exact chronological closure.
+        if min_out_of_order_fail is not None and unclosed:
+            for run_num, run_dir, receipt, git_meta, att_dir in reversed(runs_desc):
+                if run_num < min_out_of_order_fail:
                     continue
-                new_entry = {
-                    "repo_identity": real_repo_id,
-                    "source_branch": rec_branch,
-                    "target_branch": rec_target,
-                    "status": "UNCLOSED_FAIL",
-                    "run_num": run_num,
-                    "run": str(receipt.get("run") or run_dir.name),
-                    "head_sha": rec_sha,
-                    "merge_base_sha": rec_mb,
-                    "reason": diag,
-                    "updated_at": int(time.time()),
-                }
-                if _fail_entry_material(unclosed.get(fkey)) != _fail_entry_material(new_entry):
-                    unclosed[fkey] = new_entry
+                if not isinstance(receipt.get("pre_mr_execution"), dict):
+                    continue
+                belongs, rec_repo_id = _resolve_run_repo(att_dir, git_meta)
+                if not belongs:
+                    continue
+                hist_status, _diag = _evaluate_historical_pre_mr_run(
+                    run_dir,
+                    receipt,
+                    git_meta,
+                    att_dir,
+                    cfg=cfg,
+                    repo_identity=real_repo_id,
+                    known_rec_repo=rec_repo_id,
+                )
+                if hist_status != "PASS_DUAL":
+                    continue
+                if _apply_pass_dual_closure(
+                    unclosed,
+                    closed,
+                    run_num=run_num,
+                    rec_attempt=_parse_attempt(receipt),
+                    rec_sha=str(git_meta.get("head_sha") or "").strip(),
+                    rec_target=_normalize_branch_ref(str(git_meta.get("requested_base_ref") or "")),
+                    rec_branch=_extract_receipt_source_branch(att_dir, git_meta) or "<detached>",
+                ):
                     changed = True
 
-        if max_seen > last_scanned:
-            last_scanned_map[real_repo_id] = max_seen
-            changed = True
+        # Bound per-repo scanned_runs map to the newest 512 individual runs so abandoned/in-flight dirs
+        # never stall scanning while ledger size remains O(1).
+        if len(repo_scanned) > 512:
+            parsed_keys = sorted(int(k) for k in repo_scanned if str(k).isdigit())
+            if len(parsed_keys) > 512:
+                cutoff = parsed_keys[-512]
+                for old_k in parsed_keys:
+                    if old_k < cutoff:
+                        repo_scanned.pop(str(old_k), None)
+                        if old_k > repo_floor:
+                            repo_floor = old_k
+                scanned_floor_all[real_repo_id] = repo_floor
+                changed = True
+
         if changed or not state_path.is_file():
-            persisted["last_scanned_by_repo"] = last_scanned_map
+            persisted["scanned_runs_by_repo"] = scanned_runs_all
+            persisted["scanned_floor_by_repo"] = scanned_floor_all
             persisted["unclosed_fails"] = unclosed
             persisted["closed_fails"] = closed
             _atomic_write_json_0600(state_path, persisted)
@@ -2348,14 +2471,25 @@ def _find_pre_mr_receipt_verdict(
     return False, f"no verified official pre-mr PASS receipt matches HEAD ({source_sha[:9]})", -1
 
 
-def _is_commit_merged_into_target(repo_cwd: str, commit_sha: str, target_branch: str) -> bool:
+def _is_commit_merged_into_target(
+    repo_cwd: str,
+    commit_sha: str,
+    target_branch: str,
+    remote_sha_cache: dict[str, str] | None = None,
+) -> bool:
     """Return True if `commit_sha` is already an ancestor of `refs/remotes/origin/<target_branch>`."""
     norm_tgt = _normalize_branch_ref(target_branch)
     if not commit_sha or not norm_tgt:
         return False
     remote_ref = f"refs/remotes/origin/{norm_tgt}"
-    rc_ref, remote_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", f"{remote_ref}^{{commit}}"])
-    if rc_ref != 0 or not remote_sha:
+    if remote_sha_cache is not None and remote_ref in remote_sha_cache:
+        remote_sha = remote_sha_cache[remote_ref]
+    else:
+        rc_ref, resolved = _run_git_short(repo_cwd, ["rev-parse", "--verify", f"{remote_ref}^{{commit}}"])
+        remote_sha = resolved if (rc_ref == 0 and resolved) else ""
+        if remote_sha_cache is not None:
+            remote_sha_cache[remote_ref] = remote_sha
+    if not remote_sha:
         return False
     return _git_is_ancestor_strict(repo_cwd, commit_sha, remote_sha, timeout=5.0)
 
@@ -2372,6 +2506,7 @@ def _find_unclosed_fail_entries(
 ) -> list[dict[str, Any]]:
     norm_tgt = _normalize_branch_ref(target_branch)
     norm_src_br = _normalize_branch_ref(source_branch)
+    remote_sha_cache: dict[str, str] = {}
     matches: list[dict[str, Any]] = []
     for entry in delivery_entries.values():
         if not isinstance(entry, dict):
@@ -2383,8 +2518,6 @@ def _find_unclosed_fail_entries(
             continue
         e_br = _normalize_branch_ref(str(entry.get("source_branch") or ""))
         e_sha = str(entry.get("head_sha") or "").strip()
-        if e_sha and e_tgt and _is_commit_merged_into_target(repo_cwd, e_sha, e_tgt):
-            continue
         matched = False
         if norm_src_br and e_br and e_br != "<detached>" and e_br == norm_src_br:
             matched = True
@@ -2393,6 +2526,8 @@ def _find_unclosed_fail_entries(
         elif e_sha and _git_is_ancestor_strict(repo_cwd, e_sha, source_sha, timeout=5.0):
             matched = True
         if matched:
+            if e_sha and e_tgt and _is_commit_merged_into_target(repo_cwd, e_sha, e_tgt, remote_sha_cache):
+                continue
             matches.append(entry)
 
     for c_entry in (closed_entries or {}).values():
@@ -2406,13 +2541,13 @@ def _find_unclosed_fail_entries(
         fail_sha = str(c_entry.get("head_sha") or "").strip()
         if not fail_sha:
             continue
-        if c_tgt and _is_commit_merged_into_target(repo_cwd, fail_sha, c_tgt):
-            continue
         if not _git_is_ancestor_strict(repo_cwd, fail_sha, source_sha, timeout=5.0):
             continue
         fix_sha = str(c_entry.get("closed_by_sha") or "").strip()
         contains_fix = _git_is_ancestor_strict(repo_cwd, fix_sha, source_sha, timeout=5.0) if fix_sha else False
         if not contains_fix:
+            if c_tgt and _is_commit_merged_into_target(repo_cwd, fail_sha, c_tgt, remote_sha_cache):
+                continue
             fix_hint = fix_sha[:9] if fix_sha else "unknown"
             base_reason = str(c_entry.get("reason") or "").strip()
             detail = f"historical FAIL (closed by {fix_hint}) re-exposed without fix commit {fix_hint}"
@@ -2435,26 +2570,32 @@ def _find_unclosed_fail_entries(
     return matches
 
 
-def _try_consume_pre_mr_override(
+def _try_consume_pre_mr_overrides_atomic(
     *,
     runtime_real: Path,
     repo_identity: str,
     source_sha: str,
-    target_branch: str,
+    target_branches: list[str],
     accepted_actions: tuple[str, ...] | frozenset[str],
     home: Path,
     consume: bool = True,
     allowed_signers: Path | None = None,
     delivery_action: str = "",
-) -> tuple[bool, str]:
-    """Verify and (when consume=True) log usage of a commit-SHA-bound signed Ed25519 delivery-chain receipt."""
+) -> tuple[bool, list[str]]:
+    """Atomically verify (and when consume=True, record usage for) Ed25519 receipts across ALL required targets under one lock.
+
+    Returns `(True, matched_receipt_ids)` if every required target matched a valid unexpired signed receipt,
+    or `(False, missing_targets)` with ZERO writes and ZERO audit lines if any target failed.
+    """
+    dedup_targets = list(dict.fromkeys(_normalize_branch_ref(t) for t in target_branches if _normalize_branch_ref(t)))
+    if not dedup_targets:
+        return True, []
     app_dir = runtime_real / "approvals"
     store_path = app_dir / "pre_mr_overrides.json"
     if not store_path.is_file():
-        return False, ""
+        return False, dedup_targets
     lock_path = app_dir / ".pre_mr_gate.lock"
     audit_path = app_dir / "pre_mr_override_audit.jsonl"
-    norm_tgt = _normalize_branch_ref(target_branch)
     signers_path = (
         allowed_signers
         if allowed_signers is not None
@@ -2476,36 +2617,54 @@ def _try_consume_pre_mr_override(
             raise DeliveryGateInternalError(f"Override receipt store {store_path} is corrupt: {exc}") from exc
         if not isinstance(data, dict) or not isinstance(data.get("receipts"), list):
             raise DeliveryGateInternalError(f"Override receipt store {store_path} has invalid schema.")
-        for rec in data["receipts"]:
-            if not isinstance(rec, dict):
-                continue
-            if rec.get("consumed_at") is not None:
-                continue
-            issued_at = rec.get("issued_at")
-            expires_at = rec.get("expires_at")
-            if (
-                not isinstance(issued_at, int)
-                or isinstance(issued_at, bool)
-                or not isinstance(expires_at, int)
-                or isinstance(expires_at, bool)
-            ):
-                continue
-            if not (1 <= (expires_at - issued_at) <= 900):
-                continue
-            if issued_at > now + 5 or expires_at < now:
-                continue
-            if str(rec.get("repo_identity") or "") != repo_identity:
-                continue
-            if str(rec.get("source_commit_sha") or "") != source_sha:
-                continue
-            if _normalize_branch_ref(str(rec.get("target_branch") or "")) != norm_tgt:
-                continue
-            if str(rec.get("action") or "") not in accepted_actions:
-                continue
-            sig_ok, _sig_detail = ovr_mod.verify_receipt_signature(rec, allowed_signers=signers_path)
-            if not sig_ok:
-                continue
-            if consume:
+
+        matched_by_tgt: dict[str, dict[str, Any]] = {}
+        missing_tgts: list[str] = []
+        for norm_tgt in dedup_targets:
+            matched_rec: dict[str, Any] | None = None
+            for rec in data["receipts"]:
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("consumed_at") is not None:
+                    continue
+                issued_at = rec.get("issued_at")
+                expires_at = rec.get("expires_at")
+                if (
+                    not isinstance(issued_at, int)
+                    or isinstance(issued_at, bool)
+                    or not isinstance(expires_at, int)
+                    or isinstance(expires_at, bool)
+                ):
+                    continue
+                if not (1 <= (expires_at - issued_at) <= 900):
+                    continue
+                if issued_at > now + 5 or expires_at < now:
+                    continue
+                if str(rec.get("repo_identity") or "") != repo_identity:
+                    continue
+                if str(rec.get("source_commit_sha") or "") != source_sha:
+                    continue
+                if _normalize_branch_ref(str(rec.get("target_branch") or "")) != norm_tgt:
+                    continue
+                if str(rec.get("action") or "") not in accepted_actions:
+                    continue
+                sig_ok, _sig_detail = ovr_mod.verify_receipt_signature(rec, allowed_signers=signers_path)
+                if not sig_ok:
+                    continue
+                matched_rec = rec
+                break
+            if matched_rec is None:
+                missing_tgts.append(norm_tgt)
+            else:
+                matched_by_tgt[norm_tgt] = matched_rec
+
+        if missing_tgts:
+            return False, missing_tgts
+
+        if consume:
+            audit_rows: list[dict[str, Any]] = []
+            for norm_tgt in dedup_targets:
+                rec = matched_by_tgt[norm_tgt]
                 stage = delivery_action or str(rec.get("action") or "delivery")
                 used_actions = rec.get("used_actions")
                 if not isinstance(used_actions, list):
@@ -2515,9 +2674,7 @@ def _try_consume_pre_mr_override(
                 rec["used_actions"] = used_actions
                 rec["use_count"] = int(rec.get("use_count") or 0) + 1
                 rec["last_used_at"] = now
-                _atomic_write_json_0600(store_path, data)
-                _append_audit_0600(
-                    audit_path,
+                audit_rows.append(
                     {
                         "event": "used",
                         "ts": now,
@@ -2530,15 +2687,48 @@ def _try_consume_pre_mr_override(
                         "use_count": rec["use_count"],
                         "reason": rec.get("reason"),
                         "sig_verified": True,
-                    },
+                    }
                 )
-            return True, str(rec.get("id") or "override")
-        return False, ""
+            _atomic_write_json_0600(store_path, data)
+            for row in audit_rows:
+                _append_audit_0600(audit_path, row)
+
+        return True, [str(matched_by_tgt[t].get("id") or "override") for t in dedup_targets]
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
             os.close(lock_fd)
+
+
+def _try_consume_pre_mr_override(
+    *,
+    runtime_real: Path,
+    repo_identity: str,
+    source_sha: str,
+    target_branch: str,
+    accepted_actions: tuple[str, ...] | frozenset[str],
+    home: Path,
+    consume: bool = True,
+    allowed_signers: Path | None = None,
+    delivery_action: str = "",
+) -> tuple[bool, str]:
+    """Verify and (when consume=True) log usage of a single-target Ed25519 delivery-chain receipt."""
+    norm_tgt = _normalize_branch_ref(target_branch)
+    if not norm_tgt:
+        return False, ""
+    ok, ids = _try_consume_pre_mr_overrides_atomic(
+        runtime_real=runtime_real,
+        repo_identity=repo_identity,
+        source_sha=source_sha,
+        target_branches=[norm_tgt],
+        accepted_actions=accepted_actions,
+        home=home,
+        consume=consume,
+        allowed_signers=allowed_signers,
+        delivery_action=delivery_action,
+    )
+    return (True, ids[0]) if (ok and ids) else (False, "")
 
 
 def _list_repo_integration_refs(repo_cwd: str, cfg: dict[str, Any]) -> list[str]:
@@ -2672,20 +2862,34 @@ def _evaluate_delivery_gate(
     base_hint = f"origin/{norm_tgt}" if norm_tgt else (resolved_base_ref or cfg["default_base_ref"])
     accepted_ovr_actions = frozenset({"delivery", override_action})
 
-    def _commit_pending_overrides(targets_to_consume: list[str]) -> None:
+    def _commit_pending_overrides(targets_to_consume: list[str]) -> dict[str, str] | None:
         if not consume_override:
-            return
-        for tgt_item in dict.fromkeys(t for t in targets_to_consume if t):
-            _try_consume_pre_mr_override(
-                runtime_real=runtime_real,
-                repo_identity=repo_identity,
-                source_sha=source_sha,
-                target_branch=tgt_item,
-                accepted_actions=accepted_ovr_actions,
-                home=home,
-                consume=True,
-                delivery_action=override_action,
+            return None
+        dedup = list(dict.fromkeys(_normalize_branch_ref(t) for t in targets_to_consume if _normalize_branch_ref(t)))
+        if not dedup:
+            return None
+        ok_commit, detail_list = _try_consume_pre_mr_overrides_atomic(
+            runtime_real=runtime_real,
+            repo_identity=repo_identity,
+            source_sha=source_sha,
+            target_branches=dedup,
+            accepted_actions=accepted_ovr_actions,
+            home=home,
+            consume=True,
+            delivery_action=override_action,
+        )
+        if not ok_commit:
+            missing_tgts = detail_list or dedup
+            hints = "\n".join(
+                _format_override_hint(repo_top, source_sha, mt, home, "delivery")
+                for mt in missing_tgts
             )
+            return _deny(
+                f"Blocked by harness-guard: Ed25519 override receipt expired or became invalid during atomic commit "
+                f"for target(s) [{', '.join(missing_tgts)}] before {delivery_kind} (fail-closed).\n"
+                + hints
+            )
+        return None
 
     # 1. Unconditional unclosed official FAIL check across ALL matching unclosed & re-exposed closed FAILs
     fail_target_filter = norm_tgt if (override_action != "git_push" or pushing_integration_branch) else ""
@@ -2778,15 +2982,13 @@ def _evaluate_delivery_gate(
             )
 
         if not norm_tgt or norm_tgt in approved_fail_tgts:
-            _commit_pending_overrides(approved_fail_tgts)
-            return None
+            return _commit_pending_overrides(approved_fail_tgts)
         pending_override_tgts.extend(approved_fail_tgts)
 
     # 1.5 Non-integration feature/orphan branch push with no resolved baseline ref:
     # unified here so PreToolUse and native git-pre-push-guard.py stay 100% symmetric.
     if not resolved_base_ref and not pushing_integration_branch and override_action == "git_push":
-        _commit_pending_overrides(pending_override_tgts)
-        return None
+        return _commit_pending_overrides(pending_override_tgts)
 
     diff_ok, changed_files, total_churn, biz_count, diff_err = _collect_diff_stats(repo_cwd, resolved_base_ref, source_sha, cfg)
     if resolved_base_ref and not diff_ok:
@@ -2796,11 +2998,9 @@ def _evaluate_delivery_gate(
 
     # 2. Pure non-exec doc / non-high-risk tiny churn (<business_file_limit) / empty push exemption
     if not pushing_integration_branch and override_action == "git_push" and resolved_base_ref and diff_ok and not changed_files and total_churn == 0:
-        _commit_pending_overrides(pending_override_tgts)
-        return None
+        return _commit_pending_overrides(pending_override_tgts)
     if not pushing_integration_branch and _is_pre_mr_exempt_diff(changed_files, total_churn, cfg, biz_count):
-        _commit_pending_overrides(pending_override_tgts)
-        return None
+        return _commit_pending_overrides(pending_override_tgts)
 
     has_high_risk = (not changed_files) or any(_is_pre_mr_high_risk_path(p, cfg) for p in changed_files)
     over_churn = total_churn > cfg["churn_review_limit"]
@@ -2814,8 +3014,7 @@ def _evaluate_delivery_gate(
         and not over_churn
         and not over_biz
     ):
-        _commit_pending_overrides(pending_override_tgts)
-        return None
+        return _commit_pending_overrides(pending_override_tgts)
 
     # 4. Verify formal 6-tuple official pre-mr PASS receipt
     ok, diag, _ = _find_pre_mr_receipt_verdict(
@@ -2841,8 +3040,7 @@ def _evaluate_delivery_gate(
             delivery_action=override_action,
         )
         if has_tgt_ovr:
-            _commit_pending_overrides([*pending_override_tgts, norm_tgt])
-            return None
+            return _commit_pending_overrides([*pending_override_tgts, norm_tgt])
         scale_notes: list[str] = []
         if over_churn:
             scale_notes.append(
@@ -2861,8 +3059,7 @@ def _evaluate_delivery_gate(
         )
 
     # 5. Formal 6-tuple heterogeneous pre-mr PASS reached: allow delivery directly without post-PASS churn block
-    _commit_pending_overrides(pending_override_tgts)
-    return None
+    return _commit_pending_overrides(pending_override_tgts)
 
 
 def _parse_glab_mr_submission(rest: list[str]) -> tuple[bool, str, str, str, str, str]:
@@ -3073,6 +3270,8 @@ def _update_tracked_shell_env(exe_low: str | None, rest: list[str], env_vars: di
             shell_env.update(env_vars)
         return True
     if exe_low == "export":
+        if env_vars:
+            shell_env.update(env_vars)
         for tok in rest:
             if tok.startswith("-"):
                 continue
@@ -3085,6 +3284,8 @@ def _update_tracked_shell_env(exe_low: str | None, rest: list[str], env_vars: di
         return True
     if exe_low in ("declare", "typeset"):
         if any(a == "-x" or (a.startswith("-") and not a.startswith("--") and "x" in a[1:]) for a in rest):
+            if env_vars:
+                shell_env.update(env_vars)
             for tok in rest:
                 if tok.startswith("-"):
                     continue
@@ -3096,11 +3297,166 @@ def _update_tracked_shell_env(exe_low: str | None, rest: list[str], env_vars: di
                     shell_env[tok] = ""
             return True
     if exe_low == "unset":
+        if env_vars:
+            shell_env.update(env_vars)
+        # `-f` deletes functions (not variables). Even without `-f`, static flat-segment scanning cannot
+        # prove `unset` executes unconditionally in the parent shell (e.g. `(unset ...)`, `false && unset ...`,
+        # `true | unset ...`), so forbidden Git security env vars remain monotonically sticky (fail-closed).
+        has_func_flag = False
+        var_names: list[str] = []
+        end_opts = False
         for tok in rest:
-            if not tok.startswith("-"):
-                shell_env.pop(tok, None)
+            if not end_opts and tok == "--":
+                end_opts = True
+                continue
+            if not end_opts and tok.startswith("-"):
+                if not tok.startswith("--") and "f" in tok[1:]:
+                    has_func_flag = True
+                continue
+            var_names.append(tok)
+        if not has_func_flag:
+            for name in var_names:
+                if _has_forbidden_git_inline_env({name: ""}):
+                    continue
+                shell_env.pop(name, None)
         return True
     return False
+
+
+def _check_glab_segment_pre_mr_receipt(
+    rest: list[str],
+    repo_cwd: str,
+    cfg: dict[str, Any],
+    home: Path,
+    *,
+    env_vars: dict[str, str] | None = None,
+) -> dict[str, str] | None:
+    bypass_env = cfg["bypass_env"]
+    allow_env_bypass = bool(cfg.get("allow_env_bypass", False))
+    env_bypass_global = os.environ.get(bypass_env, "0") == "1"
+    eff_glab_env = dict(env_vars or {})
+    env_bypass_local = eff_glab_env.get(bypass_env) == "1"
+    if allow_env_bypass and (env_bypass_global or env_bypass_local):
+        return None
+    requires_gate, action_kind, source_branch, target_branch, mr_iid, repo_arg = _parse_glab_mr_submission(rest)
+    if not requires_gate:
+        return None
+    bad_git_env = _has_forbidden_git_inline_env(eff_glab_env)
+    if bad_git_env:
+        return _deny(
+            f"Blocked by harness-guard: Git repo/config env override ({', '.join(bad_git_env)}) on formal glab MR delivery is prohibited (fail-closed); "
+            "run glab from the target repository directory instead."
+        )
+    if not repo_cwd or not Path(repo_cwd).is_dir():
+        return _deny("Blocked by harness-guard: formal MR delivery cannot locate a valid git repository (fail-closed).")
+    rc_top, repo_top = _run_git_short(repo_cwd, ["rev-parse", "--show-toplevel"])
+    if rc_top != 0 or not repo_top:
+        return _deny("Blocked by harness-guard: formal MR delivery cannot resolve git repository root (fail-closed).")
+
+    rc_br, cur_branch = _run_git_short(repo_cwd, ["branch", "--show-current"])
+    cur_branch = _normalize_branch_ref(cur_branch) if rc_br == 0 else ""
+
+    override_action = "mr_ready" if action_kind == "mr_update_review" else "mr_create"
+    delivery_kind = "MR ready/review submission" if action_kind == "mr_update_review" else "formal MR creation"
+
+    meta_sha = ""
+    if action_kind == "mr_update_review":
+        need_meta = (
+            not source_branch
+            or not target_branch
+            or not cur_branch
+            or bool(cfg["integration_branch_re"].match(cur_branch))
+        )
+        if mr_iid and need_meta:
+            m_sb, m_tb, m_sha = _resolve_glab_mr_metadata_ro(mr_iid, repo_arg, repo_cwd)
+            if not source_branch and m_sb:
+                source_branch = m_sb
+            if not target_branch and m_tb:
+                target_branch = m_tb
+            if m_sha:
+                meta_sha = m_sha
+        if not source_branch and (not cur_branch or cfg["integration_branch_re"].match(cur_branch)):
+            return _deny(
+                f"Blocked by harness-guard: checkout is on integration/detached ref ({cur_branch or 'detached'}) "
+                f"and MR (!{mr_iid or '?'}) source branch could not be resolved (fail-closed). "
+                "Switch to the feature branch or pass explicit `-s <source_branch> -b <target_branch>`."
+            )
+
+    source_sha = ""
+    if meta_sha:
+        rc_msha, verified_msha = _run_git_short(repo_cwd, ["rev-parse", "--verify", f"{meta_sha}^{{commit}}"])
+        if rc_msha == 0 and verified_msha:
+            source_sha = verified_msha
+        else:
+            return _deny(
+                f"Blocked by harness-guard: authoritative remote MR commit {meta_sha[:12]} for !{mr_iid or '?'} "
+                "is missing locally (fail-closed); run `git fetch` rather than falling back to a stale local branch."
+            )
+    if not source_sha:
+        if source_branch:
+            for cand_ref in (source_branch, f"origin/{source_branch}"):
+                rc_sha, resolved_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", f"{cand_ref}^{{commit}}"])
+                if rc_sha == 0 and resolved_sha:
+                    source_sha = resolved_sha
+                    break
+            if not source_sha:
+                return _deny(
+                    f"Blocked by harness-guard: source branch {source_branch!r} could not be resolved locally (fail-closed); "
+                    "run `git fetch` or verify `-s <source_branch>`."
+                )
+        else:
+            rc_sha, resolved_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", "HEAD^{commit}"])
+            if rc_sha != 0 or not resolved_sha:
+                return _deny(f"Blocked by harness-guard: cannot resolve HEAD commit before {delivery_kind} (fail-closed).")
+            source_sha = resolved_sha
+
+    eff_source_branch = _normalize_branch_ref(source_branch) if source_branch else cur_branch
+
+    resolved_base_ref = ""
+    expected_merge_base = ""
+    norm_tgt = _normalize_branch_ref(target_branch)
+    if not norm_tgt:
+        return _deny(
+            f"Blocked by harness-guard: {delivery_kind} omitted target branch (fail-closed); "
+            "refusing to guess default branch. Pass explicit `-b <target_branch>`."
+        )
+    for cand in (f"origin/{norm_tgt}", norm_tgt):
+        rc_c, _ = _run_git_short(repo_cwd, ["rev-parse", "--verify", cand])
+        if rc_c == 0:
+            resolved_base_ref = cand
+            rc_mb, mb = _run_git_short(repo_cwd, ["merge-base", cand, source_sha])
+            if rc_mb == 0 and mb:
+                expected_merge_base = mb
+            break
+    if not resolved_base_ref:
+        return _deny(
+            f"Blocked by harness-guard: target branch {norm_tgt!r} cannot be resolved locally (fail-closed); "
+            "run `git fetch` and verify `-b <target_branch>`."
+        )
+
+    denied = _evaluate_delivery_gate(
+        repo_cwd=repo_cwd,
+        repo_top=repo_top,
+        source_branch=eff_source_branch,
+        source_sha=source_sha,
+        target_branch=norm_tgt,
+        resolved_base_ref=resolved_base_ref,
+        expected_merge_base=expected_merge_base,
+        delivery_kind=delivery_kind,
+        override_action=override_action,
+        cfg=cfg,
+        home=home,
+        pushing_integration_branch=False,
+        consume_override=True,
+    )
+    if denied is not None:
+        if not allow_env_bypass and (env_bypass_global or env_bypass_local):
+            denied["reason"] = (
+                denied["reason"]
+                + f"\n(Note: `{bypass_env}=1` env bypass is disabled by policy; use an Ed25519 signed human override receipt.)"
+            )
+        return denied
+    return None
 
 
 def _check_glab_pre_mr_receipt(
@@ -3111,11 +3467,6 @@ def _check_glab_pre_mr_receipt(
     *,
     inherited_env: dict[str, str] | None = None,
 ) -> dict[str, str] | None:
-    bypass_env = cfg["bypass_env"]
-    allow_env_bypass = bool(cfg.get("allow_env_bypass", False))
-    env_bypass_global = os.environ.get(bypass_env, "0") == "1"
-    if allow_env_bypass and env_bypass_global:
-        return None
     glab_dir: Path | None = (
         Path(os.path.realpath(str(_expand_path(eff_cwd, home))))
         if eff_cwd.strip()
@@ -3138,133 +3489,16 @@ def _check_glab_pre_mr_receipt(
             continue
         if exe_name != "glab":
             continue
-        eff_glab_env = {**glab_env, **env_vars}
-        env_bypass_local = eff_glab_env.get(bypass_env) == "1"
-        if allow_env_bypass and env_bypass_local:
-            continue
-        requires_gate, action_kind, source_branch, target_branch, mr_iid, repo_arg = _parse_glab_mr_submission(rest)
-        if not requires_gate:
-            continue
-        bad_git_env = _has_forbidden_git_inline_env(eff_glab_env)
-        if bad_git_env:
-            return _deny(
-                f"Blocked by harness-guard: Git repo/config env override ({', '.join(bad_git_env)}) on formal glab MR delivery is prohibited (fail-closed); "
-                "run glab from the target repository directory instead."
-            )
         seg_dir = glab_dir
         for d in chdir_targets:
             resolved_d = _resolve_shell_path(d, seg_dir, home)
             if resolved_d is not None:
                 seg_dir = resolved_d
         repo_cwd = str(seg_dir) if seg_dir is not None else eff_cwd
-        if not repo_cwd or not Path(repo_cwd).is_dir():
-            return _deny("Blocked by harness-guard: formal MR delivery cannot locate a valid git repository (fail-closed).")
-        rc_top, repo_top = _run_git_short(repo_cwd, ["rev-parse", "--show-toplevel"])
-        if rc_top != 0 or not repo_top:
-            return _deny("Blocked by harness-guard: formal MR delivery cannot resolve git repository root (fail-closed).")
-
-        rc_br, cur_branch = _run_git_short(repo_cwd, ["branch", "--show-current"])
-        cur_branch = _normalize_branch_ref(cur_branch) if rc_br == 0 else ""
-
-        override_action = "mr_ready" if action_kind == "mr_update_review" else "mr_create"
-        delivery_kind = "MR ready/review submission" if action_kind == "mr_update_review" else "formal MR creation"
-
-        meta_sha = ""
-        if action_kind == "mr_update_review":
-            need_meta = (
-                not source_branch
-                or not target_branch
-                or not cur_branch
-                or bool(cfg["integration_branch_re"].match(cur_branch))
-            )
-            if mr_iid and need_meta:
-                m_sb, m_tb, m_sha = _resolve_glab_mr_metadata_ro(mr_iid, repo_arg, repo_cwd)
-                if not source_branch and m_sb:
-                    source_branch = m_sb
-                if not target_branch and m_tb:
-                    target_branch = m_tb
-                if m_sha:
-                    meta_sha = m_sha
-            if not source_branch and (not cur_branch or cfg["integration_branch_re"].match(cur_branch)):
-                return _deny(
-                    f"Blocked by harness-guard: checkout is on integration/detached ref ({cur_branch or 'detached'}) "
-                    f"and MR (!{mr_iid or '?'}) source branch could not be resolved (fail-closed). "
-                    "Switch to the feature branch or pass explicit `-s <source_branch> -b <target_branch>`."
-                )
-
-        source_sha = ""
-        if meta_sha:
-            rc_msha, verified_msha = _run_git_short(repo_cwd, ["rev-parse", "--verify", f"{meta_sha}^{{commit}}"])
-            if rc_msha == 0 and verified_msha:
-                source_sha = verified_msha
-            else:
-                return _deny(
-                    f"Blocked by harness-guard: authoritative remote MR commit {meta_sha[:12]} for !{mr_iid or '?'} "
-                    "is missing locally (fail-closed); run `git fetch` rather than falling back to a stale local branch."
-                )
-        if not source_sha:
-            if source_branch:
-                for cand_ref in (source_branch, f"origin/{source_branch}"):
-                    rc_sha, resolved_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", f"{cand_ref}^{{commit}}"])
-                    if rc_sha == 0 and resolved_sha:
-                        source_sha = resolved_sha
-                        break
-                if not source_sha:
-                    return _deny(
-                        f"Blocked by harness-guard: source branch {source_branch!r} could not be resolved locally (fail-closed); "
-                        "run `git fetch` or verify `-s <source_branch>`."
-                    )
-            else:
-                rc_sha, resolved_sha = _run_git_short(repo_cwd, ["rev-parse", "--verify", "HEAD^{commit}"])
-                if rc_sha != 0 or not resolved_sha:
-                    return _deny(f"Blocked by harness-guard: cannot resolve HEAD commit before {delivery_kind} (fail-closed).")
-                source_sha = resolved_sha
-
-        eff_source_branch = _normalize_branch_ref(source_branch) if source_branch else cur_branch
-
-        resolved_base_ref = ""
-        expected_merge_base = ""
-        norm_tgt = _normalize_branch_ref(target_branch)
-        if not norm_tgt:
-            return _deny(
-                f"Blocked by harness-guard: {delivery_kind} omitted target branch (fail-closed); "
-                "refusing to guess default branch. Pass explicit `-b <target_branch>`."
-            )
-        for cand in (f"origin/{norm_tgt}", norm_tgt):
-            rc_c, _ = _run_git_short(repo_cwd, ["rev-parse", "--verify", cand])
-            if rc_c == 0:
-                resolved_base_ref = cand
-                rc_mb, mb = _run_git_short(repo_cwd, ["merge-base", cand, source_sha])
-                if rc_mb == 0 and mb:
-                    expected_merge_base = mb
-                break
-        if not resolved_base_ref:
-            return _deny(
-                f"Blocked by harness-guard: target branch {norm_tgt!r} cannot be resolved locally (fail-closed); "
-                "run `git fetch` and verify `-b <target_branch>`."
-            )
-
-        denied = _evaluate_delivery_gate(
-            repo_cwd=repo_cwd,
-            repo_top=repo_top,
-            source_branch=eff_source_branch,
-            source_sha=source_sha,
-            target_branch=norm_tgt,
-            resolved_base_ref=resolved_base_ref,
-            expected_merge_base=expected_merge_base,
-            delivery_kind=delivery_kind,
-            override_action=override_action,
-            cfg=cfg,
-            home=home,
-            pushing_integration_branch=False,
-            consume_override=True,
+        denied = _check_glab_segment_pre_mr_receipt(
+            rest, repo_cwd, cfg, home, env_vars={**glab_env, **env_vars}
         )
         if denied is not None:
-            if not allow_env_bypass and (env_bypass_global or env_bypass_local):
-                denied["reason"] = (
-                    denied["reason"]
-                    + f"\n(Note: `{bypass_env}=1` env bypass is disabled by policy; use an Ed25519 signed human override receipt.)"
-                )
             return denied
     return None
 
@@ -3807,6 +4041,7 @@ def check_shell_command(
     *,
     _depth: int = 0,
     _inherited_env: dict[str, str] | None = None,
+    _out_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
     cmd_text = None
     for key in ("CommandLine", "command", "cmd"):
@@ -3815,6 +4050,9 @@ def check_shell_command(
             cmd_text = val.strip()
             break
     if not cmd_text:
+        if _out_env is not None and _inherited_env:
+            _out_env.clear()
+            _out_env.update(_inherited_env)
         return _allow()
 
     eff_cwd = str(args.get("Cwd") or args.get("cwd") or cwd or "")
@@ -3845,16 +4083,6 @@ def check_shell_command(
         else None
     )
     shell_env: dict[str, str] = dict(_inherited_env or {})
-
-    if pm_cfg and "glab" in cmd_text.lower():
-        try:
-            pm_verdict = _check_glab_pre_mr_receipt(cmd_text, eff_cwd, pm_cfg, home, inherited_env=shell_env)
-        except DeliveryGateInternalError:
-            raise
-        except Exception as exc:
-            raise DeliveryGateInternalError(f"glab MR delivery gate failed: {type(exc).__name__}: {exc}") from exc
-        if pm_verdict is not None:
-            return pm_verdict
 
     for seg in segments:
         env_vars, exe, rest, chdir_targets = _unwrap_command(seg)
@@ -3913,18 +4141,27 @@ def check_shell_command(
         if exe_low == "eval":
             inner_eval = " ".join(rest).strip()
             if inner_eval:
-                if _depth >= 4 and _text_looks_like_delivery(inner_eval):
-                    return _deny("Blocked by harness-guard: nested eval wrapper around delivery command is prohibited (fail-closed).")
+                if _depth >= 4 and (
+                    _text_looks_like_delivery(inner_eval)
+                    or any(k in inner_eval.upper() for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"))
+                ):
+                    return _deny("Blocked by harness-guard: nested eval wrapper around delivery/git-env command is prohibited (fail-closed).")
                 if _depth < 4:
+                    # `eval` executes in the current shell: propagate mutated shell_env back to caller.
+                    # (`sh -c`/`bash -c` above intentionally omits `_out_env` to preserve subshell isolation.)
+                    eval_out_env: dict[str, str] = {}
                     sub_verdict = check_shell_command(
                         {"CommandLine": inner_eval},
                         cur_cwd_str,
                         policy,
                         _depth=_depth + 1,
                         _inherited_env=eff_env,
+                        _out_env=eval_out_env,
                     )
                     if sub_verdict.get("decision") == "deny":
                         return sub_verdict
+                    shell_env.clear()
+                    shell_env.update(eval_out_env)
 
         if exe_low == "xargs" and _text_looks_like_delivery(" ".join(rest)):
             if pm_cfg or "pre_mr_override.py" in " ".join(rest):
@@ -3934,6 +4171,16 @@ def check_shell_command(
             joined_rest = " ".join(rest)
             if _text_looks_like_delivery(joined_rest) and (pm_cfg or "pre_mr_override" in joined_rest):
                 return _deny("Blocked by harness-guard: inline interpreter delivery or override call (`-c`/`-e`) is prohibited (fail-closed).")
+
+        if exe_low == "glab" and pm_cfg:
+            try:
+                pm_verdict = _check_glab_segment_pre_mr_receipt(rest, cur_cwd_str, pm_cfg, home, env_vars=eff_env)
+            except DeliveryGateInternalError:
+                raise
+            except Exception as exc:
+                raise DeliveryGateInternalError(f"glab MR delivery gate failed: {type(exc).__name__}: {exc}") from exc
+            if pm_verdict is not None:
+                return pm_verdict
 
         if exe_low == "git":
             if _is_mutating_git_hooks_path_config(rest):
@@ -3991,6 +4238,9 @@ def check_shell_command(
             if denied is not None:
                 return denied
 
+    if _out_env is not None:
+        _out_env.clear()
+        _out_env.update(shell_env)
     return _allow()
 
 

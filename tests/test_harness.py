@@ -2660,6 +2660,285 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
                     )
                     self.assertEqual(self._eval("git push origin feat/multi-tgt", str(repo), policy_on)["decision"], "allow")
 
+    def test_r4_remediation_run320_all_six_findings(self):
+        """Regression suite for all 6 findings (2 P1 + 3 P2 + 1 advisory) from run-320 pre-mr R3."""
+        override_mod = _load_script("agy_pre_mr_override_r4", REPO_ROOT / "scripts" / "pre_mr_override.py")
+        policy_on = {
+            "pre_mr_receipt_gate": {
+                "enabled": True,
+                "default_base_ref": "origin/main",
+                "integration_refs": ["origin/main", "origin/develop"],
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            state_root = root / "state_runtime"
+            state_root.mkdir()
+            key_dir = fake_home / ".gemini" / "harness" / "keys"
+            key_dir.mkdir(parents=True, mode=0o700)
+            priv_key = key_dir / "test_ed25519"
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", override_mod.SIGNER_PRINCIPAL, "-f", str(priv_key)],
+                check=True,
+                capture_output=True,
+            )
+            allowed_signers = key_dir / "pre_mr_override_allowed_signers"
+            allowed_signers.write_text(
+                f"{override_mod.SIGNER_PRINCIPAL} {Path(f'{priv_key}.pub').read_text(encoding='utf-8').strip()}\n",
+                encoding="utf-8",
+            )
+            repo, base_sha, git_env = self._init_repo(root, feature_branch="feat/oo-a")
+            repo_id = os.path.realpath(str(repo / ".git"))
+            other_ws = root / "other_ws"
+            other_ws.mkdir()
+            repo_b, base_b, git_env_b = self._init_repo(other_ws, feature_branch="feat/other")
+            repo_b_id = os.path.realpath(str(repo_b / ".git"))
+            b_sha = self._commit_file(repo_b, "styles/b.css", ".b{color:blue}\n", git_env_b)
+            a_sha = self._commit_file(repo, "styles/a.css", ".a{color:red}\n", git_env)
+
+            with mock.patch.dict(
+                os.environ,
+                {"AGY_HARNESS_HOME": str(fake_home), "AUTOLOOP_STATE_ROOT": str(state_root)},
+            ), mock.patch.object(guard, "PRE_MR_OVERRIDE_ALLOWED_SIGNERS", allowed_signers):
+                # R4-1A (P1): Cross-repo out-of-order completion — Repo B finishes run-101 while Repo A's run-100
+                # is still in-flight (no receipt.json yet); once run-100 lands FAIL, Repo A MUST detect & deny!
+                (state_root / "evidence" / "run-100").mkdir(parents=True, exist_ok=True)
+                self._write_receipt(
+                    state_root, 101, head_sha=b_sha, merge_base_sha=base_b,
+                    repo_identity=repo_b_id, source_branch="feat/other", verdict="PASS",
+                )
+                self.assertEqual(self._eval("git push origin feat/oo-a", str(repo), policy_on)["decision"], "allow")
+                self._write_receipt(
+                    state_root, 100, head_sha=a_sha, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/oo-a", verdict="FAIL",
+                )
+                self.assertEqual(self._eval("git push origin feat/oo-a", str(repo), policy_on)["decision"], "deny")
+
+                # R4-1B (P1): Same-run attempt-1 FAIL overwritten by attempt-2 PASS_DUAL in run-100 closes FAIL!
+                att2_dir = state_root / "evidence" / "run-100" / "attempt-2"
+                (att2_dir / "pre-mr").mkdir(parents=True, exist_ok=True)
+                (att2_dir / "git.meta.json").write_text(
+                    json.dumps({
+                        "base_status": "resolved",
+                        "requested_base_ref": "origin/main",
+                        "merge_base_sha": base_sha,
+                        "head_sha": a_sha,
+                        "working_dirty": False,
+                        "truncated": False,
+                        "repo_identity": repo_id,
+                        "source_branch": "feat/oo-a",
+                    }),
+                    encoding="utf-8",
+                )
+                for role in ("reviewer_a", "reviewer_b", "arbiter"):
+                    (att2_dir / "pre-mr" / f"{role}.exit").write_text("0\n", encoding="utf-8")
+                (state_root / "evidence" / "run-100" / "receipt.json").write_text(
+                    json.dumps({
+                        "run": "100",
+                        "attempt": 2,
+                        "verdict": "PASS",
+                        "verify_exit_code": 0,
+                        "reviewer_readonly_verified": True,
+                        "veto_errors": [],
+                        "pre_mr_execution": {
+                            "effective_mode": "dual-arbiter",
+                            "reason": "test_attempt2",
+                            "coverage_summary": {
+                                "reviewer_a": {"ok": True},
+                                "reviewer_b": {"ok": True},
+                                "arbiter": {"ok": True, "blocking_count": 0, "unresolved_high_severity_count": 0},
+                            },
+                            "role_models": {
+                                "reviewer_a": {"configured": "gemini-4-neon-xhigh", "effective": "gemini-4-neon-xhigh"},
+                                "reviewer_b": {"configured": "claude-sonnet-5-5", "effective": "claude-sonnet-5-5"},
+                                "arbiter": {"configured": "gemini-4-neon-xhigh", "effective": "gemini-4-neon-xhigh"},
+                            },
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                self.assertEqual(self._eval("git push origin feat/oo-a", str(repo), policy_on)["decision"], "allow")
+
+                # R4-1C (P1): Out-of-order same-branch FAIL (run-104 on sha_1) arriving AFTER newer PASS_DUAL (run-105 on sha_2)
+                # preserves chronological closure for sha_2 + doc child while blocking revert to sha_1; abandoned run-106 never stalls run-107!
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/oo-same", "main"], check=True, capture_output=True)
+                s1 = self._commit_file(repo, "styles/s1.css", ".s1{color:red}\n", git_env)
+                s2 = self._commit_file(repo, "styles/s2.css", ".s2{color:green}\n", git_env)
+                self._write_receipt(
+                    state_root, 105, head_sha=s2, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/oo-same", verdict="PASS",
+                )
+                self.assertEqual(self._eval("git push origin feat/oo-same", str(repo), policy_on)["decision"], "allow")
+                # Now older run-104 FAIL on s1 lands late + abandoned run-106 has no receipt
+                self._write_receipt(
+                    state_root, 104, head_sha=s1, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/oo-same", verdict="FAIL",
+                )
+                (state_root / "evidence" / "run-106").mkdir(parents=True, exist_ok=True)
+                self._commit_file(repo, "docs/after_s2.md", "# doc after s2\n", git_env)
+                self.assertEqual(self._eval("git push origin feat/oo-same", str(repo), policy_on)["decision"], "allow")
+                # Reverting to s1 re-exposes closed run-104 FAIL -> denied!
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/oo-revert", s1], check=True, capture_output=True)
+                self.assertEqual(self._eval("git push origin feat/oo-revert", str(repo), policy_on)["decision"], "deny")
+                # Subsequent run-107 FAIL after abandoned run-106 is still reconciled cleanly!
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/after-abandon", "main"], check=True, capture_output=True)
+                ab_sha = self._commit_file(repo, "styles/ab.css", ".ab{color:gray}\n", git_env)
+                self._write_receipt(
+                    state_root, 107, head_sha=ab_sha, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/after-abandon", verdict="FAIL",
+                )
+                self.assertEqual(self._eval("git push origin feat/after-abandon", str(repo), policy_on)["decision"], "deny")
+
+                # R4-2 (P1) & R4-4 (P2): Sticky forbidden Git env vars across `unset -f` / `(unset ...)` / `false && unset ...` /
+                # `true | unset ...` and `eval 'export ...'` propagation into subsequent `git` and `glab`, while preserving `sh -c` isolation!
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/env-test", "main"], check=True, capture_output=True)
+                env_sha = self._commit_file(repo, "src/main/java/EnvTest.java", "public class EnvTest {}\n", git_env)
+                self._write_receipt(
+                    state_root, 108, head_sha=env_sha, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/env-test", verdict="PASS",
+                )
+                self.assertEqual(self._eval("git push origin feat/env-test", str(repo), policy_on)["decision"], "allow")
+                self.assertEqual(
+                    self._eval('glab mr create -s feat/env-test -b main -t "fix: env" -d "ok"', str(repo), policy_on)["decision"],
+                    "allow",
+                )
+                for env_bypass in (
+                    f"export GIT_DIR={repo_b}/.git && unset -f GIT_DIR && git push origin feat/env-test",
+                    f"export GIT_DIR={repo_b}/.git; (unset GIT_DIR); git push origin feat/env-test",
+                    f"export GIT_DIR={repo_b}/.git && false && unset GIT_DIR && git push origin feat/env-test",
+                    f"export GIT_DIR={repo_b}/.git && true | unset GIT_DIR && git push origin feat/env-test",
+                    "GIT_CONFIG_PARAMETERS=\"'alias.p=push' 'core.hooksPath=/dev/null'\" sh -c \"false && unset GIT_CONFIG_PARAMETERS; git p origin HEAD:main\"",
+                    f'export GIT_DIR={repo_b}/.git && unset -f GIT_DIR && glab mr create -s feat/env-test -b main -t "fix" -d "ok"',
+                    f'export GIT_DIR={repo_b}/.git; (unset GIT_DIR); glab mr create -s feat/env-test -b main -t "fix" -d "ok"',
+                    "eval \"export GIT_CONFIG_PARAMETERS=\\\"'alias.p=push' 'core.hooksPath=/dev/null'\\\"\" && git p origin HEAD:main",
+                    f"eval 'export GIT_DIR={repo_b}/.git' && git push origin feat/env-test",
+                    f'eval \'export GIT_DIR={repo_b}/.git\' && glab mr create -s feat/env-test -b main -t "fix" -d "ok"',
+                ):
+                    self.assertEqual(self._eval(env_bypass, str(repo), policy_on)["decision"], "deny", env_bypass)
+                # Subshell isolation preserved: `sh -c` internal export does NOT taint subsequent parent `git push`!
+                self.assertEqual(
+                    self._eval(f'sh -c "export GIT_DIR={repo_b}/.git && git status" && git push origin feat/env-test', str(repo), policy_on)["decision"],
+                    "allow",
+                )
+
+                # R4-3 (P2): `_find_unclosed_fail_entries` skips `_is_commit_merged_into_target` for unrelated historical `closed_fails`
+                # and caches `refs/remotes/origin/<tgt>` SHA across matched entries!
+                many_closed = {
+                    f"{repo_id}::feat/old-{i}::main::{i}": {
+                        "repo_identity": repo_id,
+                        "source_branch": f"feat/old-{i}",
+                        "target_branch": "main",
+                        "run_num": i,
+                        "head_sha": f"{i:040x}",
+                        "closed_by_sha": base_sha,
+                    }
+                    for i in range(1, 26)
+                }
+                with mock.patch.object(guard, "_is_commit_merged_into_target", wraps=guard._is_commit_merged_into_target) as m_merged:
+                    found_none = guard._find_unclosed_fail_entries(
+                        repo_cwd=str(repo),
+                        repo_identity=repo_id,
+                        source_branch="feat/env-test",
+                        source_sha=env_sha,
+                        target_branch="main",
+                        delivery_entries={},
+                        closed_entries=many_closed,
+                    )
+                    self.assertEqual(found_none, [])
+                    self.assertEqual(m_merged.call_count, 0)
+                # Multiple matched delivery_entries sharing target `main` only resolve `refs/remotes/origin/main^{commit}` ONCE!
+                multi_delivery = {
+                    f"{repo_id}::feat/env-test::main::{r}": {
+                        "repo_identity": repo_id,
+                        "source_branch": "feat/env-test",
+                        "target_branch": "main",
+                        "status": "UNCLOSED_FAIL",
+                        "run_num": r,
+                        "head_sha": env_sha,
+                    }
+                    for r in (201, 202, 203)
+                }
+                orig_run_git = guard._run_git_short
+                rev_parse_calls = []
+
+                def _counting_run_git(cwd, args, timeout=2.0):
+                    if len(args) >= 3 and args[0] == "rev-parse" and "refs/remotes/origin/main" in args[2]:
+                        rev_parse_calls.append(args[2])
+                    return orig_run_git(cwd, args, timeout=timeout)
+
+                with mock.patch.object(guard, "_run_git_short", side_effect=_counting_run_git):
+                    matched_multi = guard._find_unclosed_fail_entries(
+                        repo_cwd=str(repo),
+                        repo_identity=repo_id,
+                        source_branch="feat/env-test",
+                        source_sha=env_sha,
+                        target_branch="main",
+                        delivery_entries=multi_delivery,
+                        closed_entries={},
+                    )
+                    self.assertEqual(len(matched_multi), 3)
+                    self.assertEqual(len(rev_parse_calls), 1)
+
+                # R4-5 (P2): Existing non-zero `.exit` file AND missing-arbiter heterogeneous downgrade MUST classify as FAIL (never LEGACY_INELIGIBLE)!
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/bad-exit", "main"], check=True, capture_output=True)
+                be_sha = self._commit_file(repo, "styles/be.css", ".be{color:black}\n", git_env)
+                self._write_receipt(
+                    state_root, 109, head_sha=be_sha, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/bad-exit", verdict="PASS",
+                )
+                (state_root / "evidence" / "run-109" / "attempt-1" / "pre-mr" / "reviewer_a.exit").write_text("1\n", encoding="utf-8")
+                self.assertEqual(self._eval("git push origin feat/bad-exit", str(repo), policy_on)["decision"], "deny")
+
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/het-no-arb", "main"], check=True, capture_output=True)
+                ha_sha = self._commit_file(repo, "styles/ha.css", ".ha{color:navy}\n", git_env)
+                self._write_receipt(
+                    state_root, 110, head_sha=ha_sha, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/het-no-arb", verdict="PASS",
+                )
+                rp_110 = state_root / "evidence" / "run-110" / "receipt.json"
+                r110 = json.loads(rp_110.read_text(encoding="utf-8"))
+                r110["pre_mr_execution"]["role_models"] = {
+                    "reviewer_a": {"configured": "gemini-4-neon-high", "effective": "gemini-4-neon-high"},
+                    "reviewer_b": {"configured": "claude-sonnet-5-5", "effective": "gemini-4-neon-xhigh"},
+                    "arbiter": {},
+                }
+                rp_110.write_text(json.dumps(r110), encoding="utf-8")
+                self.assertEqual(self._eval("git push origin feat/het-no-arb", str(repo), policy_on)["decision"], "deny")
+
+                # R4-6 (P2 advisory): Atomic Phase 2 override commit fails closed with ZERO partial audit if receipt expires between Phase 1 & Phase 2!
+                state_ttl = root / "state_ttl"
+                state_ttl.mkdir()
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/ttl-race", "main"], check=True, capture_output=True)
+                ttl_sha = self._commit_file(repo, "src/main/java/TtlRace.java", "public class TtlRace {}\n", git_env)
+                with mock.patch.dict(os.environ, {"AUTOLOOP_STATE_ROOT": str(state_ttl)}):
+                    override_mod.mint_signed_receipt(
+                        repo=repo, commit=ttl_sha, target="main", action="delivery", reason="ttl boundary race",
+                        private_key=priv_key, require_passphrase=False, interactive_tty=False, approvals_dir=state_ttl / "approvals",
+                    )
+                    base_now = int(time.time())
+                    real_atomic = guard._try_consume_pre_mr_overrides_atomic
+                    call_idx = {"n": 0}
+
+                    def _clock_jump_on_commit(**kwargs):
+                        call_idx["n"] += 1
+                        if kwargs.get("consume"):
+                            with mock.patch.object(guard.time, "time", return_value=base_now + 950):
+                                return real_atomic(**kwargs)
+                        return real_atomic(**kwargs)
+
+                    with mock.patch.object(guard, "_try_consume_pre_mr_overrides_atomic", side_effect=_clock_jump_on_commit):
+                        res_ttl = self._eval("git push origin feat/ttl-race", str(repo), policy_on)
+                        self.assertEqual(res_ttl["decision"], "deny")
+                        self.assertIn("atomic commit", res_ttl["reason"])
+                    audit_ttl = [
+                        json.loads(ln)
+                        for ln in (state_ttl / "approvals" / "pre_mr_override_audit.jsonl").read_text(encoding="utf-8").splitlines()
+                        if json.loads(ln).get("event") == "used"
+                    ]
+                    self.assertEqual(audit_ttl, [])
+
     def test_pure_docs_exempt_but_skill_markdown_and_renames_require_pre_mr_receipt(self):
         policy_on = {"pre_mr_receipt_gate": {"enabled": True, "default_base_ref": "origin/main"}}
         with tempfile.TemporaryDirectory() as tmp:
