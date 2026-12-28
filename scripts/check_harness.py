@@ -519,6 +519,8 @@ def check_repo(repo_root: Path) -> tuple[list[str], int]:
         "scripts/check_privacy.py",
         "scripts/ablation_bench.py",
         "scripts/pre_mr_override.py",
+        "scripts/review_bench.py",
+        "scripts/sim_lookup.py",
     ):
         p = repo_root / exec_rel
         if not p.is_file():

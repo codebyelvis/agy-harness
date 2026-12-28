@@ -19,7 +19,7 @@
   - [`deep-research`](skills/deep-research/SKILL.md)：改编自 Google Gemini `demolab` v1.0.0 的简体中文并行一手深研工作流（3~5 正交视角、8~12 步硬预算、一手源强核、终止掉队慢任务）。
   - [`handoff-new-window`](skills/handoff-new-window/SKILL.md)：极简跨窗接力（含分支/`HEAD`/SHA-256 写归属避让）与 `extract_session_tail.py` 零爆窗崩溃/配额抢救。
 - **动态路由与编排分流**：[config/models.json](config/models.json) 单一真源管理 `fast` / `fast_escalated` / `pre_mr` / `fallback` / `manual_default`（及可选 `pre_mr_reviewer` / `pre_mr_arbiter`，默认零 Opus Neon 分层路由），[docs/rules-reference.md](docs/rules-reference.md) 提供模型档位推荐、Track 3 变更门禁（`#openspec`）与 `/autoloop` vs `/swarm` + 独立 `@verifier` 选型指南。
-- **自检、SIM 演进账本、隐私扫描与消融工具链**：零第三方依赖（纯 Python 3 标准库），开箱运行 `check_harness.py`（含 `docs/SIM.md` 尝试记忆与规则退役门禁）、`check_privacy.py`、`ablation_bench.py --record-sim` 与完整 `unittest` 回归套件。
+- **自检、SIM 决策复用、缺陷级评测与隐私工具链**：零第三方依赖（纯 Python 3 标准库），开箱运行 `check_harness.py`（含 `docs/SIM.md` 尝试记忆与规则退役门禁）、`sim_lookup.py`（只读 `<1s` / `≤1,200` 字符预算的 SIM 检索与跨模型 CRSI 决策复用 CLI）、`review_bench.py`（防词法作弊的 Pre-MR 缺陷级 Golden 召回、Reviewer/Arbiter 角色归因与 `--rescore-dir` 离线复算）、`check_privacy.py`、`ablation_bench.py --record-sim` 与完整 `unittest` 回归套件。
 
 ---
 
@@ -60,6 +60,8 @@ agy-harness/
 │   ├── check_harness.py              # 机械门禁与字节预算自检
 │   ├── check_privacy.py              # 公共仓防隐私/内网泄露扫描
 │   ├── pre_mr_override.py            # Ed25519 签名同提交 SHA 交付链紧急审批 CLI
+│   ├── review_bench.py               # Pre-MR 缺陷级 Golden 评测、角色归因与离线 --rescore-dir 复算
+│   ├── sim_lookup.py                 # 只读 SIM 检索与跨模型 CRSI 决策复用 CLI（<=3 条、<=1,200 字符、<1s）
 │   └── ablation_bench.py             # 三臂规则消融基准测试
 └── tests/
     └── test_harness.py               # 全量行为与端到端安装测试

@@ -412,6 +412,8 @@ def install(args: argparse.Namespace) -> list[str]:
         (REPO_ROOT / "scripts" / "contract_test_router.py", home / ".gemini" / "harness" / "scripts" / "contract_test_router.py", True),
         (REPO_ROOT / "scripts" / "mr_quality_baseline.py", home / ".gemini" / "harness" / "scripts" / "mr_quality_baseline.py", True),
         (REPO_ROOT / "scripts" / "pre_mr_override.py", home / ".gemini" / "harness" / "scripts" / "pre_mr_override.py", True),
+        (REPO_ROOT / "scripts" / "review_bench.py", home / ".gemini" / "harness" / "scripts" / "review_bench.py", True),
+        (REPO_ROOT / "scripts" / "sim_lookup.py", home / ".gemini" / "harness" / "scripts" / "sim_lookup.py", True),
     ]
     for src, dst, is_exec in managed_files:
         _deploy_file(

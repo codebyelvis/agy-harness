@@ -61,12 +61,20 @@ Author: elvis
 - **受保护业务仓分流与原型验证**：受 `harness-policy.json` 中 `protected_repos`（默认含 `forbidden_dirs: ["openspec"]`）保护的业务仓，L0 守卫会机械拦截向仓库内写入 `openspec/**` 过程文档；提案应落盘至对应外部工作台（如 `specs/<change-id>/` 或 `docs/req/`），写码前同样执行独立只读 Proposal Review。纸面难定胜负的技术分歧可先用 `deep-probe` 的 `spike` 模式在隔离目录跑原型验证。
 
 <a id="sim"></a>
-## Harness 轻量自进化尝试记忆（SIM）与规则退役规范
+## Harness 轻量自进化尝试记忆（SIM）与决策复用规范
 
-- **按需定位**：`~/.gemini/harness/docs/SIM.md` 仅在修改 `GEMINI.md`、`AGENTS.md`、L0 Hook、核心 Skill 或模型路由时按需读取，不进入日常业务热路径。
-- **修改前先查根因**：动手改规则或脚本前，先查对应 `surface` / `root_cause` 的历史 `attempts`（重点关注 `reverted` / `missed` 记录），避免换模型或跨周期维护时重踩已推翻的方向。
-- **测前写 `predicted`、测后写 `observed`**：`attempts` 只追加不覆盖，保留失败与回退记录；SIM 仅为 Optimizer 记忆，绝不替代测试、只读审查或人工授权。
-- **规则退役门禁**：将条目改为 `status: "retired"` 时，必须填写非空 `reopen_condition`、`retirement_basis`（`mechanical-superseded` / `ablation-internalized` / `obsolete-surface`）并追加一条 `outcome: "retired"` 的尝试记录；若以“新模型已内化”为依据（`ablation-internalized`），必须先用 `scripts/ablation_bench.py --record-sim <id> --predicted "..."` 留存真实三臂消融 `ablation_ref` 证据（脚本绝不自动退役规则）。
+- **按需只读检索（零日常业务开销）**：`~/.gemini/harness/docs/SIM.md` 仅在修改 `GEMINI.md`、`AGENTS.md`、L0 Hook、核心 Skill、模型路由或评审规则时按需触发，**绝不进入日常业务开发热路径（零新增日常 Hook 或强制步）**。改前先运行只读检索：
+  `python3 ~/.gemini/harness/scripts/sim_lookup.py --surface "<文件/模块>" --query "<问题或优化目标>" [--target-model "<当前模型>"]`
+  （默认返回 `≤3` 条、总输出 `≤1,200` 字符、本地 `<1s`、纯 stdlib 零写盘/零缓存/零联网/零模型调用）。
+- **CRSI 决策复用与「历史依据」单行约定**：
+  1. **优先复用已有诊断**：先复用已有 `root_cause`，仅当旧诊断无法解释新现象时新建条目；
+  2. **跨模型沿用理由、重评实现**：历史结论的理由（`rationale`）可跨模型家族沿用（如 Gemini → GPT、Claude → GPT），但具体实现、提示词与阈值须按目标模型与当前环境重新评估；
+  3. **失败禁盲试 & 退役人工把关**：命中 `reverted` / `ablation_fail` / `missed` 方向时，**无新证据禁止直接重试原方案**；命中 `status: "retired"` 条目时必须核对完整输出的 `reopen_condition`，**仅人工确认触发条件满足后方可重审，严禁自动恢复**；
+  4. **计划/Handoff 留痕**：治理类改动的计划或 Handoff 补 1 句 `历史依据`（命中时写清引用的 SIM 条目、规避的失败方向与本次新增假设；未命中时写 `历史依据：未命中相关尝试，新增假设为 <...>`）。
+- **高信号写入收敛（5 类值得记，停写流水账）**：
+  - `attempts` **只追加、绝不覆盖历史**，测前写 `predicted`、测后写 `observed`，且**仅记录会改变下一次优化决策的 5 类事件**：① **失败/漏检**（`ablation_fail` / `missed`）；② **预期与实测显著反差**；③ **回滚/推翻**（`reverted`）；④ **规则退役与重开评估**（`retired`）；⑤ **改向型修复**（改变了瓶颈定位、路由或门禁边界的 `fixed`）。
+  - **停止记录例行一次全绿成功流水账**；离线评测回放产物通过 `scripts/review_bench.py` 保留在本地 `.bench/`，在 `SIM.md` 中仅通过 `ablation_ref` 关联。SIM 仅为 Optimizer 记忆，绝不替代测试、只读审查或人工授权。
+- **规则退役门禁**：将条目改为 `status: "retired"` 时，必须填写非空 `reopen_condition`、`retirement_basis`（`mechanical-superseded` / `ablation-internalized` / `obsolete-surface`）并追加一条 `outcome: "retired"` 的尝试记录；本机 `ablation_bench.py` 在未完成规则文件完全隔离前仅属 `prompt_framing_only`（不可作为 `ablation-internalized` 退役依据，脚本绝不自动退役规则）。
 - **机械校验**：每次更新 `GEMINI.md`、`docs/SIM.md` 或 Harness 脚本后，必须运行 `python3 ~/.gemini/harness/scripts/check_harness.py`（开源仓内加跑 `--repo-check` 与 `check_privacy.py`）。
 
 <a id="overlay"></a>

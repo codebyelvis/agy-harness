@@ -318,3 +318,29 @@ Author: elvis
   ]
 }
 ```
+
+### sim-review-bench-and-sim-lookup-loop: Pre-MR 缺陷级评测标尺（P0）与只读 SIM 决策复用检索器（P1）
+
+```json
+{
+  "schema": "agy-sim/v1",
+  "id": "sim-review-bench-and-sim-lookup-loop",
+  "surface": "scripts/{review_bench.py,sim_lookup.py,install.py,check_harness.py} + docs/rules-reference.md#sim + README.md + tests/test_harness.py",
+  "status": "active",
+  "root_cause": "Verdict-only review benchmarks masked false golden matches (substring collisions, missing severity, unseparated discovery vs Arbiter loss), while growing SIM ledgers lacked a fast bounded read-only lookup CLI to surface prior failures, full retired reopen conditions, and cross-model rationale transfer before edits.",
+  "origin_anchor": "2026-12-28 RSI/SIM architecture review & independent P0+P1 R2 sign-off",
+  "retirement_basis": "",
+  "reopen_condition": "",
+  "attempts": [
+    {
+      "date": "2026-12-28",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Added portable lazy-loading scripts/review_bench.py (ASCII word-boundary anchor matching, expected_paths + conjunctive required_anchor_groups, strict missing/invalid severity rejection, role-level raw vs Arbiter loss vs advisory-downgrade attribution, fail-closed --rescore-dir, generic verify_frozen_arbiter_regression) and stdlib-only read-only scripts/sim_lookup.py (line-by-line fail-closed fence parser rejecting unclosed fences and non-object attempts, priority budget allocator preserving full reopen_condition and failure warnings within <=1,200 chars & <1s, generic identifier-anchored diagnostic windowing, cross-model Gemini/Claude/OpenAI rationale transfer); updated docs/rules-reference.md#sim with CRSI principles & 5 high-signal write criteria, wired install.py/check_harness.py/README.md, and added portable regression tests.",
+      "predicted": "Standalone import of review_bench.py works without autoloop/, anti-cheating/severity/attribution/fail-closed rescore checks pass, sim_lookup.py preserves full reopen_condition & event diagnostics within <=1,200 chars and --max-chars 120 while failing closed on truncated SIM ledgers, check_privacy.py reports 0 findings, and check_harness.py --repo-check + full unittest pass.",
+      "observed": "fixed: ported both P0 and P1 generic engines with zero private repo/case symbols, verified standalone scoring, fail-closed parser, budget boundaries, cross-model transfer, privacy scan (0 findings), repo-check, and full unittest suite.",
+      "outcome": "fixed",
+      "ablation_ref": ""
+    }
+  ]
+}
+```

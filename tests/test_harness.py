@@ -2567,5 +2567,198 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
             self.assertIn("!10, !11", md)
 
 
+class ReviewBenchAndSimLookupTests(unittest.TestCase):
+    def test_portable_review_bench_scoring_anti_cheating_role_attribution_and_fail_closed_rescore(self):
+        rb_path = REPO_ROOT / "scripts" / "review_bench.py"
+        rb = _load_script("agy_review_bench", rb_path)
+        self.assertIsNone(rb.pre_mr)  # Must load lazily so standalone scoring works without autoloop/
+
+        g = {
+            "golden_id": "demo-lte-boundary",
+            "expected_paths": ["src/query/filter_rules.md"],
+            "required_anchor_groups": [
+                ["LTE", "不高于"],
+                ["market_cap", "市值"],
+                ["fixed_template", "固定模板"],
+            ],
+            "severity": "P2",
+        }
+        # Substring 'lte' inside 'market_filter' MUST NOT match ASCII word-boundary anchor 'LTE'
+        false_hit = [{"path": "src/query/filter_rules.md", "severity": "P2", "root_cause": "market_filter 市值 固定模板 日志问题"}]
+        self.assertEqual(rb.score_findings_against_goldens(false_hit, [g], verdict="FAIL", cli_code=0)["recall_numerator"], 0)
+
+        # Missing or invalid severity MUST NOT bypass severity-gated recall
+        for bad_sev in ("", None, "UNKNOWN", "P9"):
+            bad_f = [{"path": "src/query/filter_rules.md", "severity": bad_sev, "root_cause": "LTE 市值 固定模板 错误"}]
+            self.assertEqual(rb.score_findings_against_goldens(bad_f, [g], verdict="FAIL", cli_code=0)["recall_numerator"], 0)
+            attr_bad = rb.score_role_attribution([g], reviewer_a_candidates=bad_f, reviewer_b_candidates=[], final_blocking=[], final_advisory=[], verdict="PASS", cli_code=0)
+            self.assertEqual(attr_bad["severity_missing_or_invalid_count"], 1)
+            self.assertEqual(attr_bad["severity_under_graded_count"], 0)
+
+        # True P2 catch downgraded by Arbiter to advisory P3 MUST attribute to arbiter_downgraded_to_advisory
+        p2_hit = [{"path": "src/query/filter_rules.md", "severity": "P2", "root_cause": "LTE 市值 固定模板 错误"}]
+        p3_adv = [{"path": "src/query/filter_rules.md", "severity": "P3", "root_cause": "LTE 市值 固定模板 错误"}]
+        attr_adv = rb.score_role_attribution([g], reviewer_a_candidates=p2_hit, reviewer_b_candidates=[], final_blocking=[], final_advisory=p3_adv, verdict="PASS", cli_code=0)
+        self.assertEqual(attr_adv["arbiter_loss_count"], 1)
+        self.assertEqual(attr_adv["arbiter_downgraded_to_advisory_golden_ids"], ["demo-lte-boundary"])
+        self.assertEqual(attr_adv["arbiter_rejected_golden_ids"], [])
+
+        # summarize_benchmark_results treats missing cli_code as invalid/error (never silently valid)
+        agg = rb.summarize_benchmark_results([{"case": "bad", "verdict": "PASS", "golden_count": 0}])
+        self.assertEqual(agg["valid_cases"], 0)
+        self.assertEqual(agg["cli_error_count"], 1)
+
+        # rescore_benchmark_dir fails closed when required raw pre-mr files are missing
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            cases_p = td / "cases.json"
+            cases_p.write_text(json.dumps({"c1": {"goldens": [g], "golden_count": 1}}), encoding="utf-8")
+            (td / "benchmark_summary.json").write_text(
+                json.dumps({"results": [{"case": "c1", "cli_code": 0, "verdict": "FAIL", "effective_routing": {"effective_mode": "dual-arbiter"}}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(FileNotFoundError):
+                rb.rescore_benchmark_dir(td, cases_p)
+
+    def test_portable_sim_lookup_readonly_budget_fail_closed_reopen_and_cross_model(self):
+        import hashlib
+
+        sl_path = REPO_ROOT / "scripts" / "sim_lookup.py"
+        sim_md = REPO_ROOT / "docs" / "SIM.md"
+        sl = _load_script("agy_sim_lookup", sl_path)
+        env = {"PYTHONDONTWRITEBYTECODE": "1", "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+        # 1. Read-only full parse & SHA-256 invariance on repo docs/SIM.md
+        sha_before = hashlib.sha256(sim_md.read_bytes()).hexdigest()
+        entries, total_atts = sl.load_sim_entries(sim_md)
+        self.assertGreaterEqual(len(entries), 6)
+        self.assertGreaterEqual(total_atts, 6)
+
+        p_live = subprocess.run(
+            [sys.executable, "-B", str(sl_path), "--sim-file", str(sim_md), "--surface", "harness-guard.py", "--query", "Ed25519 delivery gate"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(p_live.returncode, 0, p_live.stderr)
+        self.assertLessEqual(len(p_live.stdout), 1200)
+        self.assertIn("sim-policy-driven-full-delivery-gate-and-ed25519-chain", p_live.stdout)
+
+        # Minimum legal --max-chars 120 keeps stdout <= 120 incl. trailing newline; 119 exits 2
+        p_120 = subprocess.run(
+            [sys.executable, "-B", str(sl_path), "--sim-file", str(sim_md), "--query", "Ed25519", "--max-chars", "120"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(p_120.returncode, 0, p_120.stderr)
+        self.assertLessEqual(len(p_120.stdout), 120)
+        p_119 = subprocess.run(
+            [sys.executable, "-B", str(sl_path), "--sim-file", str(sim_md), "--query", "Ed25519", "--max-chars", "119"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(p_119.returncode, 2)
+        self.assertEqual(hashlib.sha256(sim_md.read_bytes()).hexdigest(), sha_before)
+
+        # 2. Synthetic adversarial fixture: reverted priority, full dual reopen_condition, event-ID windowing,
+        #    Claude -> GPT cross-model transfer, giant reopen incomplete marker, and truncated-ledger fail-closed
+        bloat = "padding_word " * 140
+        full_reopen = (
+            "Reopen only if primary change-gate is detached from skill roots and a standalone "
+            "lightweight four-anchor alignment skill without Track 3 governance is explicitly required."
+        )
+        syn_entries = [
+            {
+                "schema": "agy-sim/v1",
+                "id": "sim-syn-fixed",
+                "surface": "scripts/gate.py",
+                "status": "active",
+                "root_cause": f"Routine gate tweak {bloat}",
+                "origin_anchor": "test",
+                "retirement_basis": "",
+                "reopen_condition": "",
+                "attempts": [{
+                    "date": "2026-12-28", "model": "gemini-4-neon-high",
+                    "change": "Minor fixed tweak", "predicted": "ok",
+                    "observed": f"fixed: routine pass {bloat}", "outcome": "fixed", "ablation_ref": "",
+                }],
+            },
+            {
+                "schema": "agy-sim/v1",
+                "id": "sim-syn-reverted",
+                "surface": "scripts/gate.py",
+                "status": "watching",
+                "root_cause": f"Gate cache heuristic failed {bloat}",
+                "origin_anchor": "test",
+                "retirement_basis": "",
+                "reopen_condition": "",
+                "attempts": [{
+                    "date": "2026-12-28", "model": "claude-sonnet-5-5",
+                    "change": "Tried cache heuristic", "predicted": "faster",
+                    "observed": f"reverted: long background prefix {bloat}. Detailed trace: on pr42 reviewer caught stale cache bypass while arbiter dismissed default-off flag",
+                    "outcome": "reverted", "ablation_ref": "",
+                }],
+            },
+            {
+                "schema": "agy-sim/v1",
+                "id": "sim-syn-retired",
+                "surface": "scripts/legacy_gate.py",
+                "status": "retired",
+                "root_cause": "Legacy gate retired cleanly",
+                "origin_anchor": "test",
+                "retirement_basis": "mechanical-superseded",
+                "reopen_condition": full_reopen,
+                "attempts": [{
+                    "date": "2026-12-28", "model": "gemini-4-carbon-medium",
+                    "change": "Retired legacy gate", "predicted": "clean",
+                    "observed": "retired: detached cleanly", "outcome": "retired", "ablation_ref": "",
+                }],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            syn_md = td / "SIM.md"
+            syn_md.write_text(
+                "# SIM\n\n" + "\n\n".join(f"### {e['id']}\n\n```json\n{json.dumps(e, indent=2)}\n```" for e in syn_entries) + "\n",
+                encoding="utf-8",
+            )
+            res_ev, txt_ev = sl.lookup_sim(
+                sim_path=syn_md, surface="gate.py", query="pr42 stale cache bypass", target_model="gpt-6-luna", max_chars=1200
+            )
+            self.assertEqual(res_ev["hits"][0]["id"], "sim-syn-reverted")
+            self.assertTrue(res_ev["hits"][0]["cross_model_transfer"])
+            self.assertLessEqual(len(txt_ev), 1200)
+            self.assertIn("pr42", txt_ev)
+            self.assertIn("⚠含失败/反差", txt_ev)
+            self.assertIn("⇄跨模型迁移(claude-sonnet-5-5->gpt-6-luna)", txt_ev)
+
+            # Full dual reopen_condition preserved without 88-char truncation
+            _, txt_ret = sl.lookup_sim(sim_path=syn_md, query="legacy_gate 退役 恢复", max_chars=1200)
+            self.assertIn(full_reopen, txt_ret)
+
+            # Giant reopen_condition emits explicit incomplete marker + line pointer
+            giant = dict(syn_entries[2], id="sim-giant", reopen_condition="Reopen ONLY if " + ("clause_detail " * 40))
+            giant_md = td / "GIANT.md"
+            giant_md.write_text(f"# SIM\n\n### sim-giant\n\n```json\n{json.dumps(giant)}\n```\n", encoding="utf-8")
+            _, txt_g = sl.lookup_sim(sim_path=giant_md, query="legacy_gate", max_chars=240)
+            self.assertLessEqual(len(txt_g), 240)
+            self.assertIn("未完整", txt_g)
+            self.assertIn("#sim-giant:L", txt_g)
+
+            # Truncated unclosed ```json fence & malformed attempts fail closed (exit 2)
+            for name, body in (
+                ("trunc.md", f"# SIM\n\n### sim-syn-fixed\n\n```json\n{json.dumps(syn_entries[0])}\n```\n\n```json\n{{\"schema\":\"agy-sim/v1\",\n"),
+                ("null_att.md", f"# SIM\n\n```json\n{json.dumps(dict(syn_entries[0], attempts=[None]))}\n```\n"),
+            ):
+                bf = td / name
+                bf.write_text(body, encoding="utf-8")
+                pb = subprocess.run(
+                    [sys.executable, "-B", str(sl_path), "--sim-file", str(bf), "--query", "gate"],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertEqual(pb.returncode, 2, f"Expected exit 2 for {name}")
+                self.assertIn("SIM_LOOKUP_ERROR", pb.stderr)
+
+            # Zero-hit honesty
+            res_z, _ = sl.lookup_sim(sim_path=syn_md, query="zzqvxjxkpt997")
+            self.assertEqual(res_z["returned_count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
