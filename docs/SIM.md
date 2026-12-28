@@ -306,6 +306,15 @@ Author: elvis
       "observed": "fixed: check_privacy.py PASS (0 findings across 39 files), check_harness.py --repo-check PASS (GEMINI.md=3164/3500 B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK), full unittest 29/29 OK (15.653s).",
       "outcome": "fixed",
       "ablation_ref": ""
+    },
+    {
+      "date": "2026-12-28",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Remediated the remaining 2 findings (1 P1 + 1 P2; Reviewer A=0) from run-324 pre-mr R4: (1) replaced shlex whitespace tokenizer with a unified POSIX-aware character lexer (_lex_shell_tokens) shared by _split_shell_segments_whitespace and _check_scope_locks_shell, properly splitting adjacent separators/redirections, stripping redirection operators with adjacent numeric fd prefixes while preserving +refspec, SSH URLs, quoted ->/<>/2, and legitimate >/dev/null 2>&1; (2) stripped the POSIX `--` option terminator in check_shell_command's eval branch so `eval -- 'export ...'` and `eval -- 'git push ...'` propagate env and enforce gates cleanly.",
+      "predicted": "check_privacy.py PASS (0 findings/39 files), check_harness.py --repo-check PASS, full unittest 30/30 OK, and official pre-mr R5 returns PASS with 0 blocking findings.",
+      "observed": "fixed: check_privacy.py PASS (0 findings across 39 files), check_harness.py --repo-check PASS (GEMINI.md=3164/3500 B, L0 pins OK, models.json OK, SIM OK, 5 core skills OK), full unittest 30/30 OK (18.259s).",
+      "outcome": "fixed",
+      "ablation_ref": ""
     }
   ]
 }

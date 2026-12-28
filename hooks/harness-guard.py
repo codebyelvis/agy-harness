@@ -940,28 +940,23 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
         "use `autoloop_ctl.py` for scope-locks/approvals and human-terminal `pre_mr_override.py` for keys."
     )
 
-    lexer = shlex.shlex(cmd_text, posix=True, punctuation_chars=";|&()\n<>")
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    lexer.commenters = "#"
-    try:
-        tokens = list(lexer)
-    except ValueError:
+    lexed = _lex_shell_tokens(cmd_text)
+    if lexed is None:
         if cwd_in_protected or any(m and m in cmd_text for m in markers):
             return _deny(deny_msg)
         return None
 
-    segments: list[tuple[str, list[str]]] = []
-    cur: list[str] = []
+    segments: list[tuple[str, list[tuple[str, str]]]] = []
+    cur: list[tuple[str, str]] = []
     prev_sep = ""
-    for tok in tokens:
-        if tok in SHELL_SEPARATORS or (tok and set(tok) <= set(";|&()\n")):
+    for kind, tok in lexed:
+        if kind == "SEP":
             if cur:
                 segments.append((prev_sep, cur))
                 cur = []
             prev_sep = tok
         else:
-            cur.append(tok)
+            cur.append((kind, tok))
     if cur:
         segments.append((prev_sep, cur))
 
@@ -972,36 +967,30 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
             pipe_tainted = False
 
         cmd_tokens: list[str] = []
+        seg_words: list[str] = []
         i = 0
         while i < len(seg):
-            tok = seg[i]
+            kind, tok = seg[i]
+            if kind == "REDIR":
+                if i + 1 < len(seg) and seg[i + 1][0] == "WORD":
+                    nxt = seg[i + 1][1]
+                    seg_words.append(nxt)
+                    is_fd_dup = tok.endswith((">&", "<&")) and (nxt == "-" or nxt.isdigit())
+                    if ">" in tok and not is_fd_dup:
+                        if (
+                            cd_tainted and not _expand_path(nxt, home).is_absolute()
+                        ) or _token_targets_protected_assets(nxt, state_real, runtime_real, protected_dirs, keys_root, cur_dir):
+                            return _deny(deny_msg)
+                    i += 2
+                    continue
+                i += 1
+                continue
+            seg_words.append(tok)
             if "`" in tok and (
                 cd_tainted
                 or _token_targets_protected_assets(tok, state_real, runtime_real, protected_dirs, keys_root, cur_dir)
             ):
                 return _deny(deny_msg)
-            if tok in REDIRECT_OPS:
-                if i + 1 < len(seg):
-                    nxt = seg[i + 1]
-                    if (
-                        cd_tainted and not _expand_path(nxt, home).is_absolute()
-                    ) or _token_targets_protected_assets(nxt, state_real, runtime_real, protected_dirs, keys_root, cur_dir):
-                        return _deny(deny_msg)
-                    i += 2
-                    continue
-                i += 1
-                continue
-            if tok.endswith((">", ">>")) and tok[:-1].isdigit():
-                if i + 1 < len(seg):
-                    nxt = seg[i + 1]
-                    if (
-                        cd_tainted and not _expand_path(nxt, home).is_absolute()
-                    ) or _token_targets_protected_assets(nxt, state_real, runtime_real, protected_dirs, keys_root, cur_dir):
-                        return _deny(deny_msg)
-                    i += 2
-                    continue
-                i += 1
-                continue
             cmd_tokens.append(tok)
             i += 1
 
@@ -1019,7 +1008,7 @@ def _check_scope_locks_shell(cmd_text: str, cwd: str = "") -> dict[str, str] | N
                 for d in chdir_targets
             )
         )
-        all_seg_tokens = [*seg, *([raw_exe] if raw_exe else []), *rest]
+        all_seg_tokens = [*seg_words, *([raw_exe] if raw_exe else []), *rest]
         seg_touches = seg_cd_tainted or any(
             _token_targets_protected_assets(t, state_real, runtime_real, protected_dirs, keys_root, seg_dir)
             for t in all_seg_tokens
@@ -1341,24 +1330,168 @@ DELIVERY_TEXT_HINT_RE = re.compile(
 )
 
 
+_REDIR_OPS_3 = ("<<<", "&>>", "<<-")
+_REDIR_OPS_2 = ("&>", ">>", "<<", "<>", ">&", "<&", ">|")
+_REDIR_OPS_1 = (">", "<")
+_SEP_OPS_2 = ("&&", "||", "|&", ";;")
+_SEP_OPS_1 = (";", "|", "&", "(", ")", "\n")
+
+
+def _lex_shell_tokens(command: str) -> list[tuple[str, str]] | None:
+    """POSIX-aware shell lexer separating segment operators, redirections (with adjacent numeric fd), and words.
+
+    Returns a list of `(kind, text)` where `kind` is `'SEP'`, `'REDIR'`, or `'WORD'`,
+    or `None` on unclosed quotes / trailing escape (fail-closed).
+    """
+    tokens: list[tuple[str, str]] = []
+    n = len(command)
+    i = 0
+    buf: list[str] = []
+    has_word = False
+    word_quoted = False
+
+    def _flush_word() -> None:
+        nonlocal has_word, word_quoted
+        if has_word:
+            tokens.append(("WORD", "".join(buf)))
+            buf.clear()
+            has_word = False
+            word_quoted = False
+
+    while i < n:
+        ch = command[i]
+        if ch in " \t\r":
+            _flush_word()
+            i += 1
+            continue
+        if ch == "#" and not has_word:
+            while i < n and command[i] != "\n":
+                i += 1
+            continue
+        if ch == "'":
+            has_word = True
+            word_quoted = True
+            i += 1
+            closed = False
+            while i < n:
+                if command[i] == "'":
+                    i += 1
+                    closed = True
+                    break
+                buf.append(command[i])
+                i += 1
+            if not closed:
+                return None
+            continue
+        if ch == '"':
+            has_word = True
+            word_quoted = True
+            i += 1
+            closed = False
+            while i < n:
+                c = command[i]
+                if c == '"':
+                    i += 1
+                    closed = True
+                    break
+                if c == "\\" and i + 1 < n:
+                    nxt = command[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        continue
+                    if nxt in ('"', "\\", "$", "`"):
+                        buf.append(nxt)
+                        i += 2
+                        continue
+                buf.append(c)
+                i += 1
+            if not closed:
+                return None
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            nxt = command[i + 1]
+            if nxt == "\n":
+                i += 2
+                continue
+            buf.append(nxt)
+            has_word = True
+            word_quoted = True
+            i += 2
+            continue
+
+        rem3 = command[i : i + 3]
+        rem2 = command[i : i + 2]
+        redir_op = ""
+        if rem3 in _REDIR_OPS_3:
+            redir_op = rem3
+        elif rem2 in _REDIR_OPS_2:
+            redir_op = rem2
+        elif ch in _REDIR_OPS_1:
+            redir_op = ch
+        if redir_op:
+            fd_prefix = ""
+            if (
+                has_word
+                and not word_quoted
+                and not redir_op.startswith("&")
+                and buf
+                and "".join(buf).isdigit()
+            ):
+                fd_prefix = "".join(buf)
+                buf.clear()
+                has_word = False
+                word_quoted = False
+            else:
+                _flush_word()
+            tokens.append(("REDIR", fd_prefix + redir_op))
+            i += len(redir_op)
+            continue
+
+        sep_op = ""
+        if rem2 in _SEP_OPS_2:
+            sep_op = rem2
+        elif ch in _SEP_OPS_1:
+            sep_op = ch
+        if sep_op:
+            _flush_word()
+            tokens.append(("SEP", sep_op))
+            i += len(sep_op)
+            continue
+
+        buf.append(ch)
+        has_word = True
+        i += 1
+
+    _flush_word()
+    return tokens
+
+
 def _split_shell_segments_whitespace(command: str) -> list[list[str]]:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&()\n")
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    lexer.commenters = "#"
-    try:
-        tokens = list(lexer)
-    except ValueError:
+    lexed = _lex_shell_tokens(command)
+    if lexed is None:
         return []
     segments: list[list[str]] = []
     current: list[str] = []
-    for tok in tokens:
-        if tok in SHELL_SEPARATORS or (tok and set(tok) <= set(";|&()\n")):
+    i = 0
+    n = len(lexed)
+    while i < n:
+        kind, tok = lexed[i]
+        if kind == "SEP":
             if current:
                 segments.append(current)
                 current = []
-        else:
-            current.append(tok)
+            i += 1
+            continue
+        if kind == "REDIR":
+            if i + 1 < n and lexed[i + 1][0] == "WORD":
+                i += 2
+            else:
+                i += 1
+            continue
+        current.append(tok)
+        i += 1
     if current:
         segments.append(current)
     return segments
@@ -4139,7 +4272,8 @@ def check_shell_command(
                 return _deny("Blocked by harness-guard: shell script wrapper around delivery command is prohibited (fail-closed).")
 
         if exe_low == "eval":
-            inner_eval = " ".join(rest).strip()
+            eval_args = rest[1:] if rest and rest[0] == "--" else rest
+            inner_eval = " ".join(eval_args).strip()
             if inner_eval:
                 if _depth >= 4 and (
                     _text_looks_like_delivery(inner_eval)

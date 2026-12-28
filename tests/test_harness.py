@@ -2939,6 +2939,98 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
                     ]
                     self.assertEqual(audit_ttl, [])
 
+    def test_r5_remediation_run324_redirection_lexer_and_eval_double_dash(self):
+        """Regression suite for run-324 P1 attached/fd redirection bypass & P2 `eval --` option terminator."""
+        policy_full = {
+            "pre_mr_receipt_gate": {
+                "enabled": True,
+                "default_base_ref": "origin/main",
+                "integration_refs": ["origin/main"],
+            },
+            "required_build_tools": [
+                {
+                    "enabled": True,
+                    "bare_exe": "mvn",
+                    "required_bin": "/opt/maven/bin/mvn",
+                    "required_flags": ["-s"],
+                    "hint": "/opt/maven/bin/mvn -s settings.xml",
+                }
+            ],
+            "blocked_commands": [
+                {"enabled": True, "exe": "pi", "with_any_args": ["-p"], "reason": "Use official review launcher"},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_root = root / "state_runtime"
+            state_root.mkdir()
+            repo, base_sha, git_env = self._init_repo(root, feature_branch="feat/clean")
+            repo_id = os.path.realpath(str(repo / ".git"))
+            other_ws = root / "other_ws"
+            other_ws.mkdir()
+            repo_b, _, _ = self._init_repo(other_ws, feature_branch="feat/other")
+
+            clean_sha = self._commit_file(repo, "src/main/java/Clean.java", "public class Clean {}\n", git_env)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/dirty", "main"], check=True, capture_output=True)
+            self._commit_file(repo, "src/main/java/Dirty.java", "public class Dirty {}\n", git_env)
+            subprocess.run(["git", "-C", str(repo), "checkout", "feat/clean"], check=True, capture_output=True)
+
+            with mock.patch.dict(os.environ, {"AUTOLOOP_STATE_ROOT": str(state_root)}):
+                self._write_receipt(
+                    state_root, 1, head_sha=clean_sha, merge_base_sha=base_sha,
+                    repo_identity=repo_id, source_branch="feat/clean", verdict="PASS",
+                )
+                # P1: Attached, leading, fd-prefixed, and adjacent-punctuation redirections MUST NOT bypass ANY L0 gate!
+                for redir_bypass in (
+                    'sh</dev/null -c "git push origin feat/dirty:main"',
+                    'python3</dev/null -c "import subprocess; subprocess.run([\'git\', \'push\', \'origin\', \'feat/dirty\'])"',
+                    f'python3</dev/null {REPO_ROOT / "scripts" / "pre_mr_override.py"} issue --repo {repo} --commit {clean_sha} --target main --reason x',
+                    'xargs</dev/null git push origin feat/dirty',
+                    f'export</dev/null GIT_DIR={repo_b}/.git && git push origin feat/clean',
+                    '</dev/null git push origin feat/dirty',
+                    '2>/dev/null git push origin feat/dirty',
+                    'git</dev/null push origin feat/dirty',
+                    'glab</dev/null mr create -s feat/dirty -b main -t "fix" -d "ok"',
+                    'mvn</dev/null clean',
+                    'pi</dev/null -p "bypass"',
+                    'a;>out git push origin feat/dirty',
+                    'a&&<in git push origin feat/dirty',
+                    '(echo x)>out && git push origin feat/dirty',
+                    'cat <(git push origin feat/dirty)',
+                    f'cat /dev/null;>{repo}/.git/hooks/pre-push',
+                ):
+                    self.assertEqual(self._eval(redir_bypass, str(repo), policy_full)["decision"], "deny", redir_bypass)
+
+                # Legitimate redirections, `+refspec`, SSH URL, quoted `->`/`<`/`>`, and `echo 2 > out` remain ALLOWED!
+                for valid_cmd in (
+                    "git push origin feat/clean >/dev/null 2>&1",
+                    "git push origin feat/clean &>/dev/null",
+                    "git push origin feat/clean >|/tmp/out.log 2>&-",
+                    "git push origin +feat/clean:feat/clean >/dev/null 2>&1",
+                    "git push git@example.com:org/repo.git feat/clean >/dev/null",
+                    'glab mr create -s feat/clean -b main -t "fix: a -> b <c>" -d "x > y" >/dev/null 2>&1',
+                    f"cd {repo}/.git/hooks && cat pre-push 2>&1",
+                    "echo 2 > /tmp/out",
+                    'echo "2">/dev/null',
+                ):
+                    self.assertEqual(self._eval(valid_cmd, str(repo), policy_full)["decision"], "allow", valid_cmd)
+                self.assertEqual(guard._split_shell_segments_whitespace("echo 2 > /tmp/out"), [["echo", "2"]])
+                self.assertEqual(guard._split_shell_segments_whitespace('echo "2">/dev/null'), [["echo", "2"]])
+                self.assertEqual(guard._split_shell_segments_whitespace("2>/dev/null git push origin feat/clean"), [["git", "push", "origin", "feat/clean"]])
+
+                # P2: POSIX `eval --` option terminator MUST propagate env & check payload without breaking empty `eval --`!
+                for eval_dd_deny in (
+                    f"eval -- 'export GIT_DIR={repo_b}/.git' && git push origin feat/clean",
+                    f'eval -- \'export GIT_DIR={repo_b}/.git\' && glab mr create -s feat/clean -b main -t "fix" -d "ok"',
+                    'eval -- "git push origin feat/dirty:main"',
+                    f"eval -- export GIT_DIR={repo_b}/.git && git push origin feat/clean",
+                    f"eval -- \"eval -- 'export GIT_DIR={repo_b}/.git'\" && git push origin feat/clean",
+                    f"export GIT_DIR={repo_b}/.git && eval -- && git push origin feat/clean",
+                ):
+                    self.assertEqual(self._eval(eval_dd_deny, str(repo), policy_full)["decision"], "deny", eval_dd_deny)
+                # Empty `eval --` without taint stays allowed!
+                self.assertEqual(self._eval("eval -- && git push origin feat/clean", str(repo), policy_full)["decision"], "allow")
+
     def test_pure_docs_exempt_but_skill_markdown_and_renames_require_pre_mr_receipt(self):
         policy_on = {"pre_mr_receipt_gate": {"enabled": True, "default_base_ref": "origin/main"}}
         with tempfile.TemporaryDirectory() as tmp:
