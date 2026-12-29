@@ -67,7 +67,8 @@ python3 "$CTL" run \
   --commit-msg-file /tmp/commit_msg.txt \
   --review-profile pre-mr
 ```
-（超长测试加 `--async` 后用 `python3 "$CTL" status <batch_id>` 查询；需要显式换模型可加 `--model <id>`。）
+（需要显式换模型可加 `--model <id>`。）
+- **Pre-flight 与防空转巡检**：`pre-mr` 发起前自动执行秒级模型档位预检（`models.json` 不合格立即阻断）；`pre-mr` 双路盲审常规耗时 6~12 分钟，依赖后台命令完成事件唤醒并单次挂 `NotificationTimeoutSeconds >= 900` 兜底，**禁 `<600s` 定时轮询或反复 `status` 空转**；仅 `>15m` 超长套件用 `--async` 且查态间隔 `>= 600s`；纯只读检索/探索 Subagent 显式指定 `Model="flash"`（禁默认 `inherit`）。
 
 ### 4. 结果收敛与熔断
 - **`PASS`**：脚本自动标记需求 `status: passed`；输出精简交付摘要（需求文件、改动资产、验证退出码/计数、非空 `agent_assumptions`、审查报告路径），**严禁对已绿 Diff 自动追加精简/重构 pass**（重构须作为用户新请求切片重跑 `run`）。未获授权不执行额外 Git 写操作。

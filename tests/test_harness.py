@@ -1973,7 +1973,7 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
                 self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "deny")
                 self._write_receipt(state_root, 11, head_sha=code_sha, merge_base_sha=base_sha, repo_identity=repo_id, verdict="FAIL")
                 self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "deny")
-                self._write_receipt(state_root, 12, head_sha=code_sha, merge_base_sha=base_sha, repo_identity=repo_id, model="gemini-4-carbon-high")
+                self._write_receipt(state_root, 12, head_sha=code_sha, merge_base_sha=base_sha, repo_identity=repo_id, model="gemini-4-carbon-medium")
                 self.assertIn("downgraded", self._eval(cmd, str(repo), policy_on)["reason"])
                 self._write_receipt(state_root, 13, head_sha=code_sha, merge_base_sha=base_sha, repo_identity=repo_id, truncated=True)
                 self.assertIn("truncated", self._eval(cmd, str(repo), policy_on)["reason"])
@@ -2014,6 +2014,286 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
                         self._eval("glab mr update 12 --reviewer +reviewer", str(repo), policy_on)["decision"],
                         "deny",
                     )
+
+    def test_carbon_and_argon_high_tier_variants_allowed_and_low_tiers_blocked(self):
+        for spec in (
+            "antigravity/gemini-4-carbon:high",
+            "gemini-4-carbon:high",
+            "gemini-4-carbon-high",
+            "antigravity/gemini-4-carbon:xhigh",
+            "gemini-4-carbon-xhigh",
+            "antigravity/gemini-4-argon:high",
+            "gemini-4-argon-high",
+            "antigravity/gemini-4-argon:xhigh",
+            "gemini-4-argon-xhigh",
+            "openai-codex/gpt-5.1-codex-max:high",
+            "openai-codex/gpt-5.1-codex-max-high",
+            "openai-codex/gpt-5.1-codex-max:xhigh",
+            "antigravity/claude-opus-4-6:max",
+            "antigravity/claude-opus-4-6-max:max",
+            "gemini-4-neon:max",
+            "gemini-2.5-pro-high",
+            "antigravity/gemini-3.1-pro:xhigh",
+            "google/gemini-3.1-pro-preview:high",
+            "google/gemini-2.5-pro-preview-06-05:high",
+            "google/gemini-2.5-pro-exp-03-25:high",
+        ):
+            with self.subTest(allowed=spec):
+                ok, _ = guard.classify_pre_mr_model_tier(spec)
+                self.assertTrue(ok, f"Expected allow for {spec}")
+                self.assertFalse(guard._is_low_tier_pre_mr_model(spec, {}))
+
+        for spec in (
+            "antigravity/gemini-4-carbon:medium",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-low",
+            "gemini-4-carbon",
+            "antigravity/gemini-4-argon:medium",
+            "gemini-4-argon",
+            "gemini-4-neon-medium",
+            "gemini-2.5-pro-medium",
+            "gemini-2.5-pro",
+            "gemini-2.5-pro-preview",
+            "gemini-2.5-pro-preview-flash:high",
+            "gemini-2.5-pro-lite-preview:high",
+            "gemini-4-pro-orchestrator:high",
+            "gemini-3.1-pro-preview-low:high",
+            "google/gemini-3.1-pro-preview:max",
+            "gemini-4-helium-high",
+            "gemini-4-hydrogen-high",
+            "claude-haiku-4-5-high",
+            "gemini-4-flash-high",
+            "gemini-pro-orchestrator-neon",
+            "gemini-4-carbon-low:high",
+            "claude-sonnet-5-5-minimal:high",
+            "claude-sonnet-5-5-minimal-high",
+            "gpt-5.4-low-minimal:high",
+            "gpt-5.4-low-minimal-high",
+            "claude-opus-4-6-off:high",
+            "claude-opus-4-6-off-high",
+            "openai-codex/gpt-5.4-max:high",
+            "openai-codex/gpt-5.4-max-high",
+            "gpt-5.1-codex-max",
+            "openai-codex/gpt-5.1-codex-max:medium",
+            "openai-codex/gpt-6.3:max",
+            "gpt-6.3:max",
+            "gpt-6.3-max",
+            "gpt-5.1-codex-max:max",
+            "o3:max",
+            "antigravity/gpt-6.3:max",
+            "gpt-5.4-low-high",
+            "gpt-5.4-low-high:high",
+            "claude-sonnet-5-5-medium-high",
+        ):
+            with self.subTest(blocked=spec):
+                ok, _ = guard.classify_pre_mr_model_tier(spec)
+                self.assertFalse(ok, f"Expected deny for {spec}")
+                self.assertTrue(guard._is_low_tier_pre_mr_model(spec, {}))
+
+        # Legacy default low_tier_model_pattern (containing carbon), empty, whitespace, and invalid regex do NOT block carbon-high;
+        # genuine custom operator regex DOES block carbon-high.
+        for pat in (
+            None,
+            "",
+            "   ",
+            guard.DEFAULT_PRE_MR_LOW_TIER_MODEL_RE,
+            guard.LEGACY_PRE_MR_LOW_TIER_MODEL_RE,
+            "[unclosed-regex",
+        ):
+            pol_raw = {"pre_mr_receipt_gate": {"enabled": True}}
+            if pat is not None:
+                pol_raw["pre_mr_receipt_gate"]["low_tier_model_pattern"] = pat
+            parsed_cfg = guard._parse_pre_mr_gate_cfg(pol_raw)
+            assert parsed_cfg is not None
+            self.assertFalse(parsed_cfg["custom_low_tier_pattern"], f"Unexpected custom flag for {pat!r}")
+            self.assertFalse(guard._is_low_tier_pre_mr_model("gemini-4-carbon-high", parsed_cfg))
+        custom_cfg = guard._parse_pre_mr_gate_cfg(
+            {"pre_mr_receipt_gate": {"enabled": True, "low_tier_model_pattern": r"(?:^|[-_/:])(carbon)(?:$|[-_/:])"}}
+        )
+        assert custom_cfg is not None
+        self.assertTrue(custom_cfg["custom_low_tier_pattern"])
+        self.assertTrue(guard._is_low_tier_pre_mr_model("gemini-4-carbon-high", custom_cfg))
+
+        policy_on = {"pre_mr_receipt_gate": {"enabled": True, "default_base_ref": "origin/main"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Pi-driver effective_spec coalescing: preserves effort for split --model/--thinking, keeps -codex-max model name intact,
+            # avoids double provider/, and fails closed on malformed or conflicting raw vs spec_obj.
+            rec_pi_hi = guard._extract_role_model_records(
+                {
+                    "role_models": {
+                        "reviewer_a": {
+                            "configured": "gpt-5.1-codex-max",
+                            "effective": "gpt-5.1-codex-max",
+                            "effective_spec": {"driver": "pi", "provider": "openai-codex", "model": "gpt-5.1-codex-max", "effort": "high"},
+                        },
+                        "reviewer_b": {
+                            "configured": "gpt-6.3",
+                            "effective": "gpt-6.3",
+                            "effective_spec": {"driver": "pi", "provider": "openai-codex", "model": "openai-codex/gpt-6.3", "effort": "high"},
+                        },
+                    }
+                },
+                root,
+            )
+            self.assertEqual(rec_pi_hi["reviewer_a"]["effective"], "openai-codex/gpt-5.1-codex-max:high")
+            self.assertFalse(guard._is_low_tier_pre_mr_model(rec_pi_hi["reviewer_a"]["effective"], {}))
+            self.assertEqual(rec_pi_hi["reviewer_b"]["effective"], "openai-codex/gpt-6.3:high")
+            self.assertFalse(guard._is_low_tier_pre_mr_model(rec_pi_hi["reviewer_b"]["effective"], {}))
+
+            # Explicit raw provider preserved when spec_obj omits provider; provider-only spec on empty raw yields ""
+            self.assertEqual(
+                guard._coalesce_role_model_with_spec("openai-codex/gpt-6.3", {"model": "gpt-6.3", "effort": "high"}),
+                "openai-codex/gpt-6.3:high",
+            )
+            self.assertEqual(guard._coalesce_role_model_with_spec("", {"provider": "openai-codex"}), "")
+
+            for bad_info in (
+                {"effective": "gpt-5.1-codex-max", "effective_spec": {"driver": "pi", "provider": "openai-codex", "model": "gpt-5.1-codex-max", "effort": "low"}},
+                {"effective": "gpt-5.1-codex-max", "effective_spec": {"driver": "pi", "provider": "openai-codex", "model": "gpt-5.1-codex-max", "effort": "medium"}},
+                {"effective": "gemini-4-carbon-low:high", "effective_spec": {"driver": "agy", "provider": "antigravity", "model": "gemini-4-carbon", "effort": "high"}},
+                {"effective": "antigravity/gemini-4-flash", "effective_spec": {"driver": "pi", "provider": "openai-codex", "model": "gpt-6.3", "effort": "high"}},
+                {"effective": "gemini-4-neon-high", "effective_spec": {"driver": "agy", "provider": "antigravity", "model": "gemini-4-neon", "effort": "medium"}},
+                {"effective": "gpt-6.3", "effective_spec": {"model": "openai-codex/gpt-6.3", "effort": "max"}},
+                {"effective": "gpt-6.3", "effective_spec": {"provider": "antigravity", "model": "openai-codex/gpt-6.3", "effort": "max"}},
+                {"effective": "antigravity/gpt-6.3", "effective_spec": {"model": "openai-codex/gpt-6.3", "effort": "high"}},
+                {"effective": "gpt-6.3:max", "effective_spec": {"provider": "openai-codex"}},
+            ):
+                rec_bad = guard._extract_role_model_records({"role_models": {"reviewer_b": bad_info}}, root)
+                self.assertTrue(
+                    guard._is_low_tier_pre_mr_model(rec_bad["reviewer_b"]["effective"], {}),
+                    f"Expected fail-closed deny for {bad_info} -> {rec_bad}",
+                )
+
+            state_root = root / "state_runtime"
+            state_root.mkdir()
+            models_file = root / "models.json"
+            models_file.write_text(
+                json.dumps({
+                    "pre_mr": "antigravity/gemini-4-neon:xhigh",
+                    "pre_mr_reviewer_a": "antigravity/gemini-4-neon:high",
+                    "pre_mr_reviewer_b": "antigravity/gemini-4-carbon:high",
+                    "pre_mr_arbiter": "antigravity/gemini-4-neon:xhigh",
+                }),
+                encoding="utf-8",
+            )
+            repo, base_sha, git_env = self._init_repo(root)
+            repo_id = os.path.realpath(str(repo / ".git"))
+            code_sha = self._commit_file(repo, "src/main/java/CarbonOk.java", "public class CarbonOk {}\n", git_env)
+            cmd = 'glab mr create --push -b main -t "fix: carbon high" -d "ok"'
+            with mock.patch.dict(os.environ, {"AUTOLOOP_STATE_ROOT": str(state_root), "HARNESS_MODELS_JSON": str(models_file)}):
+                self._write_receipt(
+                    state_root,
+                    40,
+                    head_sha=code_sha,
+                    merge_base_sha=base_sha,
+                    repo_identity=repo_id,
+                    verdict="PASS",
+                    reviewer_a_model="gemini-4-neon-high",
+                    reviewer_b_model="gemini-4-carbon-high",
+                    arbiter_model="gemini-4-neon-xhigh",
+                )
+                self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "allow")
+                self._write_receipt(
+                    state_root,
+                    41,
+                    head_sha=code_sha,
+                    merge_base_sha=base_sha,
+                    repo_identity=repo_id,
+                    verdict="PASS",
+                    reviewer_a_model="gemini-4-neon-high",
+                    reviewer_b_model="gemini-4-argon-xhigh",
+                    arbiter_model="gemini-4-neon-xhigh",
+                )
+                self.assertEqual(self._eval(cmd, str(repo), policy_on)["decision"], "allow")
+
+                # v5 -> v6 self-healing migration & historical missing-effort LEGACY_INELIGIBLE neutrality
+                state_mig = root / "state_v5_mig"
+                (state_mig / "approvals").mkdir(parents=True)
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/carbon-heal", "main"], check=True, capture_output=True)
+                heal_sha = self._commit_file(repo, "src/main/java/CarbonHeal.java", "public class CarbonHeal {}\n", git_env)
+                self._write_receipt(
+                    state_mig, 50, head_sha=heal_sha, merge_base_sha=base_sha, repo_identity=repo_id,
+                    source_branch="feat/carbon-heal", verdict="PASS",
+                    reviewer_a_model="gemini-4-neon-high", reviewer_b_model="gemini-4-carbon-high", arbiter_model="gemini-4-neon-xhigh",
+                )
+                # Separate branch with real FAIL (run-49) followed by legacy bare claude-sonnet-5-5 PASS (run-51) -> LEGACY_INELIGIBLE (must NOT poison AND must NOT close run-49!)
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/legacy-bare", "main"], check=True, capture_output=True)
+                bare_sha = self._commit_file(repo, "src/main/java/BareLegacy.java", "public class BareLegacy {}\n", git_env)
+                self._write_receipt(
+                    state_mig, 49, head_sha=bare_sha, merge_base_sha=base_sha, repo_identity=repo_id,
+                    source_branch="feat/legacy-bare", verdict="FAIL",
+                )
+                self._write_receipt(
+                    state_mig, 51, head_sha=bare_sha, merge_base_sha=base_sha, repo_identity=repo_id,
+                    source_branch="feat/legacy-bare", verdict="PASS",
+                    reviewer_a_model="gemini-4-neon-xhigh", reviewer_b_model="claude-sonnet-5-5", arbiter_model="gemini-4-neon-xhigh",
+                )
+                # Bare Pi gpt-6.3 & bare public gemini-2.5-pro-preview PASS -> LEGACY_INELIGIBLE, and google/gemini-2.5-pro-preview-06-05:high -> PASS_DUAL (zero unclosed_fails pollution)
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/legacy-pi", "main"], check=True, capture_output=True)
+                pi_sha = self._commit_file(repo, "src/main/java/PiLegacy.java", "public class PiLegacy {}\n", git_env)
+                self._write_receipt(
+                    state_mig, 52, head_sha=pi_sha, merge_base_sha=base_sha, repo_identity=repo_id,
+                    source_branch="feat/legacy-pi", verdict="PASS",
+                    reviewer_a_model="gemini-2.5-pro-preview", reviewer_b_model="gpt-6.3", arbiter_model="gemini-4-neon-xhigh",
+                )
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/preview-pro", "main"], check=True, capture_output=True)
+                preview_sha = self._commit_file(repo, "src/main/java/PreviewPro.java", "public class PreviewPro {}\n", git_env)
+                self._write_receipt(
+                    state_mig, 55, head_sha=preview_sha, merge_base_sha=base_sha, repo_identity=repo_id,
+                    source_branch="feat/preview-pro", verdict="PASS",
+                    reviewer_a_model="google/gemini-2.5-pro-preview-06-05:high", reviewer_b_model="claude-sonnet-5-5-high", arbiter_model="gemini-4-neon-xhigh",
+                )
+                # Real carbon-medium FAIL (run-53) + bare model with blocking_count=1 FAIL (run-54) MUST remain in unclosed_fails!
+                self._write_receipt(
+                    state_mig, 53, head_sha=pi_sha, merge_base_sha=base_sha, repo_identity=repo_id,
+                    source_branch="feat/real-low", verdict="PASS",
+                    reviewer_a_model="gemini-4-neon-high", reviewer_b_model="gemini-4-carbon-medium", arbiter_model="gemini-4-neon-xhigh",
+                )
+                self._write_receipt(
+                    state_mig, 54, head_sha=bare_sha, merge_base_sha=base_sha, repo_identity=repo_id,
+                    source_branch="feat/bare-blocking", verdict="PASS",
+                    reviewer_a_model="gemini-4-neon-high", reviewer_b_model="claude-sonnet-5-5", arbiter_model="gemini-4-neon-xhigh",
+                )
+                r54_path = state_mig / "evidence" / "run-54" / "receipt.json"
+                r54_data = json.loads(r54_path.read_text(encoding="utf-8"))
+                r54_data["pre_mr_execution"]["coverage_summary"]["arbiter"]["blocking_count"] = 1
+                r54_path.write_text(json.dumps(r54_data), encoding="utf-8")
+
+                # Pre-seed stale v5 ledger where run-50 (carbon-high) was misclassified as UNCLOSED_FAIL
+                v5_path = state_mig / "approvals" / "pre_mr_delivery_state.json"
+                v5_path.write_text(
+                    json.dumps({
+                        "schema": "agy-pre-mr-delivery-state/v5",
+                        "scanned_runs_by_repo": {repo_id: {"50": 1}},
+                        "scanned_floor_by_repo": {repo_id: 50},
+                        "unclosed_fails": {
+                            f"{repo_id}::feat/carbon-heal::main::50": {
+                                "repo_identity": repo_id,
+                                "source_branch": "feat/carbon-heal",
+                                "target_branch": "main",
+                                "status": "UNCLOSED_FAIL",
+                                "run_num": 50,
+                                "attempt": 1,
+                                "run": "50",
+                                "head_sha": heal_sha,
+                                "reason": "stale v5 carbon-high false fail",
+                            }
+                        },
+                        "closed_fails": {},
+                    }),
+                    encoding="utf-8",
+                )
+                subprocess.run(["git", "-C", str(repo), "checkout", "feat/carbon-heal"], check=True, capture_output=True)
+                with mock.patch.dict(os.environ, {"AUTOLOOP_STATE_ROOT": str(state_mig), "HARNESS_MODELS_JSON": str(models_file)}):
+                    self.assertEqual(self._eval("git push origin feat/carbon-heal", str(repo), policy_on)["decision"], "allow")
+                    st_v6 = json.loads(v5_path.read_text(encoding="utf-8"))
+                    self.assertEqual(st_v6["schema"], "agy-pre-mr-delivery-state/v6")
+                    unclosed_runs = {int(v["run_num"]) for v in st_v6["unclosed_fails"].values()}
+                    self.assertNotIn(50, unclosed_runs)
+                    self.assertNotIn(51, unclosed_runs)
+                    self.assertNotIn(52, unclosed_runs)
+                    self.assertEqual(unclosed_runs, {49, 53, 54})
 
     def test_full_delivery_gate_scheme_a_pass_through_and_commit_sha_ed25519_delivery_chain(self):
         override_mod = _load_script("agy_pre_mr_override", REPO_ROOT / "scripts" / "pre_mr_override.py")
@@ -2355,7 +2635,7 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
                 )
                 self.assertEqual(self._eval("git push origin feat/b", str(repo), policy_on)["decision"], "allow")
                 healed = json.loads(state_file.read_text(encoding="utf-8"))
-                self.assertEqual(healed["schema"], "agy-pre-mr-delivery-state/v5")
+                self.assertEqual(healed["schema"], "agy-pre-mr-delivery-state/v6")
                 self.assertEqual(healed["unclosed_fails"], {})
 
                 # Finding #2: Pruned/GC'd historical commit in closed_fails MUST NOT deadlock non-shallow repo,
@@ -2509,9 +2789,9 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
                     self._eval('glab mr create -s feat/single-real -b main -t "style: real" -d "ok"', str(repo), policy_on)["decision"],
                     "allow",
                 )
-                st_v5 = json.loads((state_root / "approvals" / "pre_mr_delivery_state.json").read_text(encoding="utf-8"))
-                self.assertEqual(st_v5["schema"], "agy-pre-mr-delivery-state/v5")
-                self.assertEqual(st_v5["unclosed_fails"], {})
+                st_v6 = json.loads((state_root / "approvals" / "pre_mr_delivery_state.json").read_text(encoding="utf-8"))
+                self.assertEqual(st_v6["schema"], "agy-pre-mr-delivery-state/v6")
+                self.assertEqual(st_v6["unclosed_fails"], {})
 
                 # R3-2: `+branch:branch` force-push refspec & `git@host:org/repo.git` SSH URL tokenize cleanly
                 subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/force", "main"], check=True, capture_output=True)
@@ -2752,7 +3032,7 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
                             },
                             "role_models": {
                                 "reviewer_a": {"configured": "gemini-4-neon-xhigh", "effective": "gemini-4-neon-xhigh"},
-                                "reviewer_b": {"configured": "claude-sonnet-5-5", "effective": "claude-sonnet-5-5"},
+                                "reviewer_b": {"configured": "claude-sonnet-5-5-high", "effective": "claude-sonnet-5-5-high"},
                                 "arbiter": {"configured": "gemini-4-neon-xhigh", "effective": "gemini-4-neon-xhigh"},
                             },
                         },
@@ -3188,7 +3468,7 @@ class GlabPreMrReceiptGateAndRouterTests(unittest.TestCase):
                             },
                             "role_models": {
                                 "reviewer_a": {"configured": "gemini-4-neon-xhigh", "effective": "gemini-4-neon-xhigh"},
-                                "reviewer_b": {"configured": "claude-sonnet-5-5", "effective": "claude-sonnet-5-5"},
+                                "reviewer_b": {"configured": "claude-sonnet-5-5-high", "effective": "claude-sonnet-5-5-high"},
                                 "arbiter": {"configured": "gemini-4-neon-xhigh", "effective": "gemini-4-neon-xhigh"},
                             },
                         },

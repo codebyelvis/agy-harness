@@ -93,7 +93,7 @@
       "scripts/"
     ],
     "high_risk_exts": [".java", ".py", ".sql", ".ts", ".tsx", ".js", ".jsx", ".kt", ".swift"],
-    "low_tier_model_pattern": "(?:^|[-_/:])(carbon|flash|lite|mini|haiku|helium|hydrogen)(?:$|[-_/:])",
+    "low_tier_model_pattern": "(?:^|[-_/:])(flash|flash_lite|lite|mini|nano|haiku|helium|hydrogen|orchestrator|low|medium|minimal|off)(?:$|[-_/:])",
     "integration_branch_pattern": "^(?:main|master|develop|dev|release/.*|feature/\\d+\\.\\d+(?:\\.\\d+)?)$"
   }
 }

@@ -1298,7 +1298,18 @@ def _arg_matches_required_flag(arg: str, flag: str) -> bool:
     return False
 
 
-DEFAULT_PRE_MR_LOW_TIER_MODEL_RE = r"(?:^|[-_/:])(carbon|flash|lite|mini|haiku|helium|hydrogen)(?:$|[-_/:])"
+DEFAULT_PRE_MR_LOW_TIER_MODEL_RE = r"(?:^|[-_/:])(flash|flash_lite|lite|mini|nano|haiku|helium|hydrogen|orchestrator|low|medium|minimal|off)(?:$|[-_/:])"
+LEGACY_PRE_MR_LOW_TIER_MODEL_RE = r"(?:^|[-_/:])(carbon|flash|lite|mini|haiku|helium|hydrogen)(?:$|[-_/:])"
+PRE_MR_KNOWN_EFFORTS = ("xhigh", "high", "medium", "low", "max", "minimal", "off")
+PRE_MR_HIGH_EFFORTS = frozenset({"high", "xhigh", "max"})
+PRE_MR_BLOCKED_FAMILY_TOKENS = frozenset({
+    "flash", "flash_lite", "lite", "mini", "nano", "haiku", "helium", "hydrogen", "orchestrator",
+    "low", "medium", "minimal", "off",
+})
+PRE_MR_GEMINI_FRONTIER_RE = re.compile(
+    r"^gemini-\d+(?:[.-]\d+)?-(?:pro|neon|carbon|argon)(?:-(?:preview|exp|latest|\d{2,8}))*$"
+)
+PRE_MR_OPENAI_O_SERIES_RE = re.compile(r"^o[134](?:$|[-.])")
 DEFAULT_PRE_MR_INTEGRATION_BRANCH_RE = r"^(?:main|master|develop|dev|release/.*|feature/\d+\.\d+(?:\.\d+)?)$"
 DEFAULT_PRE_MR_INTEGRATION_REFS = ("origin/main", "origin/master", "origin/develop")
 DEFAULT_PRE_MR_PURE_DOC_EXTS = (".md", ".txt", ".rst")
@@ -1588,12 +1599,20 @@ def _parse_pre_mr_gate_cfg(policy: dict[str, Any]) -> dict[str, Any] | None:
     raw = policy.get("pre_mr_receipt_gate")
     if not isinstance(raw, dict) or not raw.get("enabled", False):
         return None
-    low_pat = str(raw.get("low_tier_model_pattern") or DEFAULT_PRE_MR_LOW_TIER_MODEL_RE)
+    raw_low_pat = str(raw.get("low_tier_model_pattern") or "").strip()
+    low_pat = raw_low_pat or DEFAULT_PRE_MR_LOW_TIER_MODEL_RE
     int_pat = str(raw.get("integration_branch_pattern") or DEFAULT_PRE_MR_INTEGRATION_BRANCH_RE)
+    low_pat_compiled_ok = True
     try:
         low_re = re.compile(low_pat, re.IGNORECASE)
     except re.error:
         low_re = re.compile(DEFAULT_PRE_MR_LOW_TIER_MODEL_RE, re.IGNORECASE)
+        low_pat_compiled_ok = False
+    is_custom_low_pat = bool(
+        raw_low_pat
+        and low_pat_compiled_ok
+        and raw_low_pat not in (DEFAULT_PRE_MR_LOW_TIER_MODEL_RE, LEGACY_PRE_MR_LOW_TIER_MODEL_RE)
+    )
     try:
         int_re = re.compile(int_pat, re.IGNORECASE)
     except re.error:
@@ -1622,6 +1641,7 @@ def _parse_pre_mr_gate_cfg(policy: dict[str, Any]) -> dict[str, Any] | None:
         "high_risk_tokens": tuple(str(x).lower() for x in (raw.get("high_risk_tokens") or DEFAULT_PRE_MR_HIGH_RISK_TOKENS)),
         "high_risk_exts": frozenset(str(x).lower() for x in (raw.get("high_risk_exts") or DEFAULT_PRE_MR_HIGH_RISK_EXTS)),
         "low_tier_re": low_re,
+        "custom_low_tier_pattern": is_custom_low_pat,
         "integration_branch_re": int_re,
     }
 
@@ -1679,6 +1699,130 @@ def _is_pre_mr_exempt_diff(
     return False
 
 
+PI_EFFORT_SUFFIXES = ("xhigh", "high", "medium", "low", "minimal", "off")
+
+
+def _match_trailing_effort_suffix(
+    base_low: str,
+    candidates: tuple[str, ...] = PRE_MR_KNOWN_EFFORTS,
+) -> str:
+    for sfx in candidates:
+        if base_low.endswith(f"-{sfx}") and len(base_low) > len(sfx) + 1:
+            if sfx == "max" and base_low.endswith("-codex-max"):
+                continue
+            return sfx
+    return ""
+
+
+def normalize_pre_mr_model_spec(raw: str) -> dict[str, str] | None:
+    """Single-boundary model spec normalizer supporting colon and hyphen effort variants."""
+    if not isinstance(raw, str):
+        return None
+    spec = raw.strip()
+    if not spec or spec.startswith(("-", "/")) or "\x00" in spec or any(ch.isspace() or ord(ch) < 32 for ch in spec):
+        return None
+    if spec.count("/") > 1 or spec.count(":") > 1:
+        return None
+    if "/" in spec:
+        provider, rest = spec.split("/", 1)
+        provider = provider.strip().lower()
+        rest = rest.strip()
+        if not provider or not rest or rest.startswith("-"):
+            return None
+    else:
+        provider, rest = "antigravity", spec
+
+    provider_candidates = PRE_MR_KNOWN_EFFORTS if provider == "antigravity" else PI_EFFORT_SUFFIXES
+    if ":" in rest:
+        base_raw, effort_raw = rest.rsplit(":", 1)
+        base_low = base_raw.strip().lower()
+        effort = effort_raw.strip().lower()
+        if not base_low or not effort or effort not in PRE_MR_KNOWN_EFFORTS:
+            return None
+        trailing = _match_trailing_effort_suffix(base_low, provider_candidates)
+        if trailing:
+            if trailing != effort:
+                return None
+            base_low = base_low[: -(len(trailing) + 1)]
+            if not base_low:
+                return None
+        if _match_trailing_effort_suffix(base_low, provider_candidates):
+            return None
+        base = base_low
+    else:
+        rest_low = rest.lower()
+        trailing = _match_trailing_effort_suffix(rest_low, provider_candidates)
+        if trailing:
+            base = rest_low[: -(len(trailing) + 1)]
+            effort = trailing
+            if not base or _match_trailing_effort_suffix(base, provider_candidates):
+                return None
+        else:
+            base = rest_low
+            effort = ""
+
+    cli_id = f"{base}-{effort}" if (effort and "orchestrator" not in base) else base
+    canonical_spec = f"{provider}/{base}:{effort}" if effort else f"{provider}/{base}"
+    return {
+        "provider": provider,
+        "base": base,
+        "effort": effort,
+        "spec": canonical_spec,
+        "cli_id": cli_id,
+    }
+
+
+def classify_pre_mr_model_tier_detail(raw: str) -> tuple[bool, str, str]:
+    """Structured high-tier allowlist classification returning (ok, code, detail)."""
+    parsed = normalize_pre_mr_model_spec(raw)
+    if parsed is None:
+        return False, "invalid", f"invalid model spec: {raw!r}"
+    base = parsed["base"]
+    effort = parsed["effort"]
+    tokens = {tok for tok in re.split(r"[-_/:.]", base) if tok}
+    if (
+        tokens & PRE_MR_BLOCKED_FAMILY_TOKENS
+        or any(sub in base for sub in ("flash", "helium", "hydrogen", "haiku", "orchestrator"))
+    ):
+        return False, "blocked_family", f"lightweight/orchestrator model family {base!r} is disallowed for formal pre-mr"
+    has_non_codex_max_tail = base.endswith("-max") and not base.endswith("-codex-max")
+    is_frontier = (
+        not has_non_codex_max_tail
+        and (
+            bool(PRE_MR_GEMINI_FRONTIER_RE.fullmatch(base))
+            or (base.startswith("claude-") and bool(tokens & {"opus", "sonnet"}))
+            or base.startswith(("gpt-", "codex"))
+            or bool(PRE_MR_OPENAI_O_SERIES_RE.match(base))
+        )
+    )
+    if not is_frontier:
+        return False, "non_frontier", f"base model {base!r} is not in the formal pre-mr frontier allowlist"
+    if not effort:
+        return False, "missing_effort", f"base model {base!r} lacks explicit high/xhigh effort tier"
+    allow_max = parsed["provider"] == "antigravity" and (
+        bool(PRE_MR_GEMINI_FRONTIER_RE.fullmatch(base)) or base.startswith("claude-")
+    )
+    valid_high = PRE_MR_HIGH_EFFORTS if allow_max else frozenset({"high", "xhigh"})
+    if effort not in valid_high:
+        return False, "low_effort", f"reasoning effort {effort!r} is below formal pre-mr high/xhigh tier"
+    return True, "ok", parsed["spec"]
+
+
+def classify_pre_mr_model_tier(raw: str) -> tuple[bool, str]:
+    """Positive high-tier allowlist for formal pre-mr blind review & arbitration."""
+    ok, _code, detail = classify_pre_mr_model_tier_detail(raw)
+    return ok, detail
+
+
+def _is_low_tier_pre_mr_model(model_name: str, cfg: dict[str, Any]) -> bool:
+    ok, _ = classify_pre_mr_model_tier(model_name)
+    if not ok:
+        return True
+    if cfg.get("custom_low_tier_pattern") and cfg["low_tier_re"].search(model_name):
+        return True
+    return False
+
+
 def _model_family(model_name: str) -> str:
     low = (model_name or "").strip().lower()
     if "/" in low:
@@ -1687,7 +1831,7 @@ def _model_family(model_name: str) -> str:
         low = low.split(":", 1)[0]
     if not low:
         return ""
-    if "gemini" in low:
+    if any(tok in low for tok in ("gemini", "neon", "carbon", "argon", "helium", "hydrogen")):
         return "gemini"
     if any(tok in low for tok in ("claude", "sonnet", "opus", "haiku")):
         return "claude"
@@ -1731,6 +1875,49 @@ def _extract_model_from_argv_file(argv_path: Path) -> str:
     return ""
 
 
+def _coalesce_role_model_with_spec(raw_model: str, spec_obj: object) -> str:
+    raw = (raw_model or "").strip()
+    if not isinstance(spec_obj, dict):
+        return raw
+    sp_model_raw = str(spec_obj.get("model") or "").strip()
+    sp_effort = str(spec_obj.get("effort") or "").strip().lower()
+    sp_prov = str(spec_obj.get("provider") or "").strip().lower()
+    if not sp_model_raw and not sp_effort and not sp_prov:
+        return raw
+    sp_cand = f"{sp_prov}/{sp_model_raw}" if (sp_prov and sp_model_raw and "/" not in sp_model_raw) else sp_model_raw
+    parsed_sp = normalize_pre_mr_model_spec(sp_cand) if sp_cand else None
+    if sp_model_raw and parsed_sp is None:
+        return "__invalid_effective_spec__"
+    if sp_effort and sp_effort not in PRE_MR_KNOWN_EFFORTS:
+        return "__invalid_effective_spec__"
+    sp_model_prov = parsed_sp["provider"] if (parsed_sp is not None and "/" in sp_model_raw) else ""
+    if sp_prov and sp_model_prov and sp_prov != sp_model_prov:
+        return "__conflicting_effective_spec__"
+    if parsed_sp is not None and parsed_sp["effort"] and sp_effort and parsed_sp["effort"] != sp_effort:
+        return "__conflicting_effective_spec__"
+    explicit_sp_prov = sp_prov or sp_model_prov
+    eff_sp_effort = sp_effort or (parsed_sp["effort"] if parsed_sp is not None else "")
+    eff_sp_base = parsed_sp["base"] if parsed_sp is not None else ""
+    if not raw:
+        if not eff_sp_base:
+            return ""
+        out_prov = explicit_sp_prov or "antigravity"
+        return f"{out_prov}/{eff_sp_base}:{eff_sp_effort}" if eff_sp_effort else f"{out_prov}/{eff_sp_base}"
+    parsed_raw = normalize_pre_mr_model_spec(raw)
+    if parsed_raw is None:
+        return raw
+    if eff_sp_base and parsed_raw["base"] != eff_sp_base:
+        return "__conflicting_role_model_base__"
+    if "/" in raw and explicit_sp_prov and parsed_raw["provider"] != explicit_sp_prov:
+        return "__conflicting_role_model_provider__"
+    if parsed_raw["effort"] and eff_sp_effort and parsed_raw["effort"] != eff_sp_effort:
+        return "__conflicting_role_model_effort__"
+    merged_prov = (parsed_raw["provider"] if "/" in raw else "") or explicit_sp_prov or parsed_raw["provider"]
+    merged_base = parsed_raw["base"]
+    merged_effort = parsed_raw["effort"] or eff_sp_effort
+    return f"{merged_prov}/{merged_base}:{merged_effort}" if merged_effort else f"{merged_prov}/{merged_base}"
+
+
 def _extract_role_model_records(
     pre_mr: dict[str, Any],
     attempt_dir: Path,
@@ -1742,8 +1929,8 @@ def _extract_role_model_records(
     if isinstance(rm, dict):
         for role, info in rm.items():
             if isinstance(info, dict):
-                eff = str(info.get("effective") or "").strip()
-                cfg_m = str(info.get("configured") or "").strip()
+                eff = _coalesce_role_model_with_spec(str(info.get("effective") or ""), info.get("effective_spec"))
+                cfg_m = _coalesce_role_model_with_spec(str(info.get("configured") or ""), info.get("configured_spec"))
                 fb = bool(info.get("fallback_used"))
                 if eff or cfg_m:
                     records[role] = {"effective": eff, "configured": cfg_m, "fallback_used": fb}
@@ -1999,7 +2186,7 @@ def _validate_pre_mr_receipt_candidate(
             return False, f"run-{run_id} missing effective role_models ({', '.join(missing_roles)}; argv substitution prohibited)"
         for role in ("reviewer_a", "reviewer_b", "arbiter"):
             model_name = role_records[role]["effective"]
-            if cfg["low_tier_re"].search(model_name):
+            if _is_low_tier_pre_mr_model(model_name, cfg):
                 return False, f"run-{run_id} role {role} downgraded to low-tier model {model_name!r}"
         eff_a = role_records["reviewer_a"]["effective"]
         eff_b = role_records["reviewer_b"]["effective"]
@@ -2030,7 +2217,7 @@ def _validate_pre_mr_receipt_candidate(
 
     for role, rec in role_records.items():
         model_name = rec.get("effective") or ""
-        if model_name and cfg["low_tier_re"].search(model_name):
+        if model_name and _is_low_tier_pre_mr_model(model_name, cfg):
             return False, f"run-{run_id} role {role} downgraded to low-tier model {model_name!r}"
     return True, f"run-{run_id}"
 
@@ -2154,10 +2341,19 @@ def _evaluate_historical_pre_mr_run(
         return "FAIL", f"run-{run_id} was not an official pre-mr run"
 
     role_records = _extract_role_model_records(pre_mr, attempt_dir, allow_argv_fallback=False)
+    legacy_missing_effort_roles: list[str] = []
     for role, rec in role_records.items():
         model_name = rec.get("effective") or ""
-        if model_name and cfg["low_tier_re"].search(model_name):
-            return "FAIL", f"run-{run_id} role {role} downgraded to low-tier model {model_name!r}"
+        if not model_name:
+            continue
+        if cfg.get("custom_low_tier_pattern") and cfg["low_tier_re"].search(model_name):
+            return "FAIL", f"run-{run_id} role {role} downgraded to custom-blocked model {model_name!r}"
+        t_ok, t_code, _ = classify_pre_mr_model_tier_detail(model_name)
+        if not t_ok:
+            if t_code == "missing_effort":
+                legacy_missing_effort_roles.append(f"{role}={model_name}")
+            else:
+                return "FAIL", f"run-{run_id} role {role} downgraded to low-tier model {model_name!r}"
 
     eff_mode = str(pre_mr.get("effective_mode") or "").strip()
     reason = str(pre_mr.get("reason") or "").strip()
@@ -2192,6 +2388,8 @@ def _evaluate_historical_pre_mr_run(
                 return "LEGACY_INELIGIBLE", f"run-{run_id} legacy PASS lacks extended 6-tuple metadata"
         elif missing_roles:
             return "LEGACY_INELIGIBLE", f"run-{run_id} legacy PASS lacks role_models metadata"
+        if legacy_missing_effort_roles:
+            return "LEGACY_INELIGIBLE", f"run-{run_id} legacy PASS lacks explicit effort tier ({', '.join(legacy_missing_effort_roles)})"
         return "PASS_DUAL", f"run-{run_id}"
 
     if eff_mode == "single":
@@ -2207,6 +2405,8 @@ def _evaluate_historical_pre_mr_run(
             return "LEGACY_INELIGIBLE", f"run-{run_id} legacy single PASS lacks repo_identity metadata"
         if not any(rec.get("effective") for rec in role_records.values()):
             return "LEGACY_INELIGIBLE", f"run-{run_id} legacy single PASS lacks role_models metadata"
+        if legacy_missing_effort_roles:
+            return "LEGACY_INELIGIBLE", f"run-{run_id} legacy single PASS lacks explicit effort tier ({', '.join(legacy_missing_effort_roles)})"
         return "PASS_SINGLE", f"run-{run_id}"
 
     return "FAIL", f"run-{run_id} has invalid pre-mr effective_mode={eff_mode!r}"
@@ -2215,7 +2415,7 @@ def _evaluate_historical_pre_mr_run(
 def _read_delivery_state_locked(state_path: Path) -> tuple[dict[str, Any], bool]:
     if not state_path.is_file():
         return {
-            "schema": "agy-pre-mr-delivery-state/v5",
+            "schema": "agy-pre-mr-delivery-state/v6",
             "scanned_runs_by_repo": {},
             "scanned_floor_by_repo": {},
             "unclosed_fails": {},
@@ -2231,7 +2431,7 @@ def _read_delivery_state_locked(state_path: Path) -> tuple[dict[str, Any], bool]
         raise DeliveryGateInternalError(f"Delivery state ledger {state_path} has invalid root type.")
     schema = str(raw.get("schema") or "")
     if (
-        schema == "agy-pre-mr-delivery-state/v5"
+        schema == "agy-pre-mr-delivery-state/v6"
         and isinstance(raw.get("unclosed_fails"), dict)
         and isinstance(raw.get("closed_fails"), dict)
     ):
@@ -2251,12 +2451,13 @@ def _read_delivery_state_locked(state_path: Path) -> tuple[dict[str, Any], bool]
             "agy-pre-mr-delivery-state/v2",
             "agy-pre-mr-delivery-state/v3",
             "agy-pre-mr-delivery-state/v4",
+            "agy-pre-mr-delivery-state/v5",
         )
         and isinstance(raw.get("unclosed_fails"), dict)
     ):
         existing_closed = raw.get("closed_fails") if isinstance(raw.get("closed_fails"), dict) else {}
         return {
-            "schema": "agy-pre-mr-delivery-state/v5",
+            "schema": "agy-pre-mr-delivery-state/v6",
             "scanned_runs_by_repo": {},
             "scanned_floor_by_repo": {},
             "unclosed_fails": {},
