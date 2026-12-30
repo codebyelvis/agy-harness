@@ -77,6 +77,11 @@ Author: elvis
 - **规则退役门禁**：将条目改为 `status: "retired"` 时，必须填写非空 `reopen_condition`、`retirement_basis`（`mechanical-superseded` / `ablation-internalized` / `obsolete-surface`）并追加一条 `outcome: "retired"` 的尝试记录；本机 `ablation_bench.py` 在未完成规则文件完全隔离前仅属 `prompt_framing_only`（不可作为 `ablation-internalized` 退役依据，脚本绝不自动退役规则）。
 - **机械校验**：每次更新 `GEMINI.md`、`docs/SIM.md` 或 Harness 脚本后，必须运行 `python3 ~/.gemini/harness/scripts/check_harness.py`（开源仓内加跑 `--repo-check` 与 `check_privacy.py`）。
 
+- **单一权威与六稳职责**：允许多个输入渠道，但只保留单一权威出口——原则=Harness/ADR，目标=Living Spec，裁决=`deep-probe`，权限=OpenSpec/Hook，防复发=代码/测试/不变量，避重复=SIM。
+- **反冗余升格原则**：已有代码、测试与不变量足以完整支撑下一次操作时，默认不新增 Skill；可确定性防复发错误优先直接机械化，已晋升候选禁重复进入蒸馏队列。
+- **原生 `/learn` 仅作候选提案入口**：可分析归因并生成提案，但其原生批准不替代 OpenSpec、项目学习闭环或独立 Review，严禁借此直接写入全局/项目规则或未归类自动发现 Skill。
+- **原生 `/memory` 边界**：仅承接非敏感、可丢弃的个人交互偏好，不具工程或验收权威，严禁存放业务事实、凭据、审批或验收结论。
+
 <a id="overlay"></a>
 ## 本机私有扩展机制（Local Overlay）
 

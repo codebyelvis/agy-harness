@@ -3799,5 +3799,251 @@ class ReviewBenchAndSimLookupTests(unittest.TestCase):
             self.assertEqual(res_z["returned_count"], 0)
 
 
+class AgentDiscoveryGuardAndZeroDriftTests(unittest.TestCase):
+    def _eval(self, name: str, args: dict, *, cwd: str = "/tmp", policy: dict | None = None) -> dict:
+        payload = json.dumps({"toolCall": {"name": name, "args": args}, "cwd": cwd})
+        return guard.evaluate(payload, policy=policy if policy is not None else {})
+
+    def test_protected_repo_blocks_agent_discovery_dirs_and_symlink_nested_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            protected = root / "example_app"
+            (protected / ".git" / "worktrees" / "wt-feature").mkdir(parents=True)
+            (protected / ".agents").mkdir(parents=True)
+
+            wt = root / "wt-feature"
+            wt.mkdir()
+            (wt / ".git").write_text(
+                f"gitdir: {protected / '.git' / 'worktrees' / 'wt-feature'}\n",
+                encoding="utf-8",
+            )
+            repo_link = root / "repo_link"
+            repo_link.symlink_to(protected)
+
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "rules.json").write_text("{}\n", encoding="utf-8")
+            (protected / ".agents" / "rules.json").symlink_to(outside / "rules.json")
+            (protected / ".agent").symlink_to(outside)
+
+            other_repo = root / "other_repo"
+            (other_repo / ".git").mkdir(parents=True)
+            (other_repo / "rules.json").write_text("{}\n", encoding="utf-8")
+            # Symlink inside worktree pointing to external Git repo (nested .git must not short-circuit parent check)
+            (wt / ".agent").symlink_to(other_repo)
+
+            # Symlinked redirect_workbench whose directory name contains dir_markers ("example_app")
+            real_notes = root / "real_notes"
+            wb_real = real_notes / "example_app"
+            (wb_real / "docs" / "req").mkdir(parents=True)
+            notes_link = root / "notes_link"
+            notes_link.symlink_to(real_notes)
+            wb_lex = notes_link / "example_app"
+            # Protected repo symlink pointing into redirect_workbench (must still DENY via lexical)
+            (protected / "_agents").symlink_to(wb_lex)
+            # Workbench symlink pointing back into protected repo .agents (must still DENY via resolved)
+            (wb_real / "escape_link").symlink_to(protected / ".agents")
+            # Protected repo symlink pointing to a PARENT of redirect_workbench (must still DENY via lexical)
+            nested_parent_link = protected / "nested_dir"
+            nested_parent_link.mkdir()
+            (nested_parent_link / ".agents").symlink_to(real_notes)
+
+            policy = {
+                "protected_repos": [
+                    {
+                        "enabled": True,
+                        "name": "example_app",
+                        "dir_markers": ["example_app"],
+                        "redirect_workbench": str(wb_lex),
+                    }
+                ]
+            }
+
+            deny_cases = [
+                ("write_file", {"Path": str(protected / ".agents" / "rules" / "example.md")}, "/tmp"),
+                ("write_file", {"Path": str(protected / ".agents" / "rules.json")}, "/tmp"),
+                ("edit_file", {"Path": str(protected / ".agents" / "skills.json")}, "/tmp"),
+                ("write_file", {"Path": str(protected / ".agents" / "skills" / "demo" / "SKILL.md")}, "/tmp"),
+                ("write_file", {"Path": str(protected / "svc" / ".agents" / "rules" / "sub.md")}, "/tmp"),
+                ("write_file", {"Path": str(protected / ".agent" / "rules.json")}, "/tmp"),
+                ("write_file", {"Path": str(protected / "_agents" / "skills" / "x" / "SKILL.md")}, "/tmp"),
+                ("write_file", {"Path": str(protected / "_agents" / "docs" / "req" / "r1.md")}, "/tmp"),
+                ("write_file", {"Path": str(nested_parent_link / ".agents" / "example_app" / "rules.json")}, "/tmp"),
+                ("write_file", {"Path": str(wb_lex / "escape_link" / "new_rules.json")}, "/tmp"),
+                ("write_file", {"Path": str(protected / "_agent" / "rules.json")}, "/tmp"),
+                ("write_file", {"Path": str(wt / ".agents" / "skills" / "x" / "SKILL.md")}, "/tmp"),
+                ("write_file", {"Path": str(wt / "sub" / "_agent" / "rules.json")}, "/tmp"),
+                ("write_file", {"Path": str(wt / ".agent" / "rules.json")}, "/tmp"),
+                ("write_file", {"Path": str(repo_link / ".agent" / "rules.json")}, "/tmp"),
+                ("write_file", {"Path": str(repo_link / ".agents" / "rules" / "x.md")}, "/tmp"),
+                ("write_file", {"Path": "rules.json"}, str(protected / ".agent")),
+                (
+                    "write_file",
+                    {"Path": str(protected / "README.md"), "TargetFile": str(protected / ".agents" / "rules.json")},
+                    "/tmp",
+                ),
+                ("write_file", {"Path": ".agents/rules.json"}, f"  {protected}  "),
+            ]
+            for tool_name, args, cwd in deny_cases:
+                res = self._eval(tool_name, args, cwd=cwd, policy=policy)
+                self.assertEqual(res["decision"], "deny", f"Expected deny for {args} cwd={cwd!r}, got {res}")
+
+            allow_cases = [
+                ("write_file", {"Path": str(wb_lex / "docs" / "req" / "r1.md")}, "/tmp"),
+                ("write_file", {"Path": str(wb_real / "docs" / "req" / "r1.md")}, "/tmp"),
+                ("write_file", {"Path": str(protected / "skill_pkg" / "demo" / "SKILL.md")}, "/tmp"),
+                ("write_file", {"Path": str(protected / "custom-skills" / "check" / "references" / "rules.json")}, "/tmp"),
+                ("write_file", {"Path": str(protected / "src" / "main" / "java" / "App.java")}, "/tmp"),
+                ("write_file", {"Path": str(protected / "README.md")}, "/tmp"),
+                ("write_file", {"Path": str(other_repo / ".agents" / "rules" / "example.md")}, "/tmp"),
+                ("write_file", {"Path": str(other_repo / ".agent" / "rules.json")}, "/tmp"),
+            ]
+            for tool_name, args, cwd in allow_cases:
+                res = self._eval(tool_name, args, cwd=cwd, policy=policy)
+                self.assertEqual(res["decision"], "allow", f"Expected allow for {args} cwd={cwd!r}, got {res}")
+
+            # Leaf symlink redirect_workbench accessed via OS root alias (e.g. /var -> /private/var)
+            leaf_wb_link = root / "example_app_wb"
+            leaf_wb_link.symlink_to(wb_real)
+            leaf_wb_via_private = Path(os.path.realpath(str(root))) / "example_app_wb"
+            leaf_policy = {
+                "protected_repos": [
+                    {
+                        "enabled": True,
+                        "name": "example_app",
+                        "dir_markers": ["example_app"],
+                        "redirect_workbench": str(leaf_wb_link),
+                    }
+                ]
+            }
+            for target_wb in (leaf_wb_link, leaf_wb_via_private):
+                res_leaf = self._eval(
+                    "write_file",
+                    {"Path": str(target_wb / "docs" / "req" / "r1.md")},
+                    cwd="/tmp",
+                    policy=leaf_policy,
+                )
+                self.assertEqual(res_leaf["decision"], "allow", f"Expected allow for leaf wb {target_wb}, got {res_leaf}")
+
+            # Uncreated redirect_workbench target directory must stay allowed
+            future_policy = {
+                "protected_repos": [
+                    {
+                        "enabled": True,
+                        "name": "example_app",
+                        "dir_markers": ["example_app"],
+                        "redirect_workbench": str(root / "future_wb" / "example_app"),
+                    }
+                ]
+            }
+            res_future = self._eval(
+                "write_file",
+                {"Path": str(root / "future_wb" / "example_app" / "docs" / "req" / "r1.md")},
+                cwd="/tmp",
+                policy=future_policy,
+            )
+            self.assertEqual(res_future["decision"], "allow", f"Expected allow for uncreated wb, got {res_future}")
+
+    def test_l1_combined_samefile_dedup_and_global_rules_zero_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            g_home = home / ".gemini"
+            g_cfg = g_home / "config"
+            g_cfg.mkdir(parents=True)
+
+            g_md = g_home / "GEMINI.md"
+            a_md = g_cfg / "AGENTS.md"
+            g_md.write_bytes(b"g" * 1000)
+            a_md.write_bytes(b"a" * 500)
+
+            errs, size = chk_mod.check_l1_constitution(g_md, a_md)
+            self.assertEqual(errs, [])
+            self.assertEqual(size, 1000)
+            self.assertEqual(chk_mod._combined_l1_bytes(g_md, a_md), (1000, 500, 1500))
+
+            # Exceeding combined ceiling fails (6,600 B > 6,500 B)
+            g_md.write_bytes(b"g" * 3400)
+            a_md.write_bytes(b"a" * 3200)
+            errs_big, _ = chk_mod.check_l1_constitution(g_md, a_md)
+            self.assertTrue(any("Combined L1" in e for e in errs_big), errs_big)
+
+            # Symlink and hardlink pointing to same file must not double-count (3,400+3,400=6,800 > 6,500 if double-counted)
+            g_md.write_bytes(b"s" * 3400)
+            a_md.unlink()
+            a_md.symlink_to(g_md)
+            self.assertEqual(chk_mod._combined_l1_bytes(g_md, a_md), (3400, 3400, 3400))
+            self.assertEqual(chk_mod.check_l1_constitution(g_md, a_md)[0], [])
+
+            a_md.unlink()
+            os.link(g_md, a_md)
+            self.assertEqual(chk_mod._combined_l1_bytes(g_md, a_md), (3400, 3400, 3400))
+            self.assertEqual(chk_mod.check_l1_constitution(g_md, a_md)[0], [])
+
+            # Zero-drift clean baseline
+            self.assertEqual(chk_mod._check_global_rules_zero_drift(home), [])
+
+            # Extra global rule files & manifests
+            for extra in (
+                g_home / "AGENTS.md",
+                g_cfg / "GEMINI.md",
+                g_cfg / "rules.json",
+                g_cfg / "skills.json",
+            ):
+                extra.write_text("drift\n", encoding="utf-8")
+                self.assertTrue(any(extra.name in e for e in chk_mod._check_global_rules_zero_drift(home)))
+                extra.unlink()
+                extra.symlink_to(home / "dangling_target")
+                self.assertTrue(any(extra.name in e for e in chk_mod._check_global_rules_zero_drift(home)))
+                extra.unlink()
+
+            # config/rules variants
+            rules_dir = g_cfg / "rules"
+            rules_dir.mkdir()
+            self.assertEqual(chk_mod._check_global_rules_zero_drift(home), [])
+
+            ds = rules_dir / ".DS_Store"
+            ds.write_bytes(b"\x00")
+            self.assertEqual(chk_mod._check_global_rules_zero_drift(home), [])
+            ds.unlink()
+
+            ds.symlink_to(home / "fake_ds")
+            self.assertTrue(chk_mod._check_global_rules_zero_drift(home))
+            ds.unlink()
+
+            (rules_dir / "rule.md").write_text("x\n", encoding="utf-8")
+            self.assertTrue(chk_mod._check_global_rules_zero_drift(home))
+            (rules_dir / "rule.md").unlink()
+
+            sym_sub = rules_dir / "sub_link"
+            sym_sub.symlink_to(home)
+            self.assertTrue(chk_mod._check_global_rules_zero_drift(home))
+            sym_sub.unlink()
+
+            unreadable = rules_dir / "locked"
+            unreadable.mkdir()
+            try:
+                if os.geteuid() == 0:
+                    with mock.patch("os.scandir", side_effect=PermissionError("denied")):
+                        lock_errs = chk_mod._check_global_rules_zero_drift(home)
+                else:
+                    os.chmod(unreadable, 0o000)
+                    lock_errs = chk_mod._check_global_rules_zero_drift(home)
+                self.assertTrue(
+                    any("unreadable" in e.lower() or "scan" in e.lower() for e in lock_errs),
+                    lock_errs,
+                )
+            finally:
+                try:
+                    os.chmod(unreadable, 0o700)
+                except OSError:
+                    pass
+            unreadable.rmdir()
+            rules_dir.rmdir()
+
+            rules_dir.symlink_to(home / "missing_rules")
+            self.assertTrue(chk_mod._check_global_rules_zero_drift(home))
+            rules_dir.unlink()
+
+
 if __name__ == "__main__":
     unittest.main()

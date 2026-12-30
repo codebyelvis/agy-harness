@@ -380,3 +380,29 @@ Author: elvis
   ]
 }
 ```
+
+### sim-agent-discovery-guard-and-l1-zero-drift: 保护仓原生 Agent 发现目录防护、联合 L1 零漂移校验与实证四态裁决协议
+
+```json
+{
+  "schema": "agy-sim/v1",
+  "id": "sim-agent-discovery-guard-and-l1-zero-drift",
+  "surface": "hooks/harness-guard.py + config/harness-policy.example.json + scripts/check_harness.py + skills/deep-probe/SKILL.md + docs/rules-reference.md + tests/test_harness.py",
+  "status": "active",
+  "root_cause": "Protected repository checks omitted native Agent discovery directories (.agents/.agent/_agents/_agent), checked only realpath() on writes, and stopped upward traversal when hitting an inner non-matching .git marker (allowing symlinked worktree bypasses). check_harness.py lacked samefile-deduped combined L1 budgeting and fail-closed global rules zero-drift checks (including os.walk onerror). deep-probe Mode 3 and rules-reference.md lacked explicit four-state empiricism gating and /learn vs /memory boundaries.",
+  "origin_anchor": "2026-12-30 portable sync of Harness discovery-guard & empiricism-gate convergence",
+  "retirement_basis": "",
+  "reopen_condition": "",
+  "attempts": [
+    {
+      "date": "2026-12-30",
+      "model": "gemini-4-neon-xhigh",
+      "change": "Expanded DEFAULT_FORBIDDEN_DIRS and harness-policy.example.json to include .agents/.agent/_agents/_agent; updated _git_common_dir_has_marker() to realpath(cur) and continue upward past inner non-matching .git markers; checked both (resolved, lexical) candidates with cwd_lex preservation and cwd.strip() in check_write_target(). Added _candidate_in_redirect_roots() with dual (redirect_real, redirect_lex) prefix checks plus trusted_symlink_ids (os.lstat st_dev/st_ino) and root-level OS alias ancestor verification (fixing run-448 outer short-circuit and run-452 parent-symlink bypass / leaf-symlink false block). Added COMBINED_L1_BYTE_LIMIT=6500 (covering public GEMINI.md+AGENTS.md templates 6,089 B with headroom), os.path.samefile() deduped _combined_l1_bytes(), and fail-closed _check_global_rules_zero_drift() (is_symlink/not exists/not is_dir/os.walk followlinks=False onerror + non-symlink .DS_Store check) in check_harness.py and wired repo-check to both templates. Added 4-line Empiricism Gate + isolated-experiment rollback wording in deep-probe/SKILL.md, 4 single-authority/learn/memory lines in rules-reference.md, and portable AgentDiscoveryGuardAndZeroDriftTests in tests/test_harness.py.",
+      "predicted": "check_harness.py --repo-check passes; check_privacy.py reports 0 findings; full unittest suite passes (34/34 OK including AgentDiscoveryGuardAndZeroDriftTests); docs/SIM.md prefix SHA-256 remains 0cde3cbf6bf7b5ce65de2aa7a5b32859d45a2722f3f2160e7ba983ea173dd5f7.",
+      "observed": "fixed (R3): initial 5200 B ceiling tripped 3 isolated install tests against public templates (3151+2938=6089 B) -> aligned to 6500 B; run-448 (P2 outer redirect_real short-circuit & cwd_real) and run-452 (P2 parent-symlink ancestor bypass & leaf-symlink OS alias block) resolved in _candidate_in_redirect_roots() with trusted_symlink_ids. Verified check_harness.py --repo-check PASS (GEMINI.md=3151/3500 B), check_privacy.py PASS (0 findings/39 files), and full unittest 34/34 OK (18.993s).",
+      "outcome": "fixed",
+      "ablation_ref": ""
+    }
+  ]
+}
+```

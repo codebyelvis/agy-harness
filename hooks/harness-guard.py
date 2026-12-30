@@ -106,6 +106,10 @@ DEFAULT_FORBIDDEN_DOCS_SUBDIRS = frozenset({
 })
 DEFAULT_FORBIDDEN_DIRS = frozenset({
     "openspec",
+    ".agents",
+    ".agent",
+    "_agents",
+    "_agent",
 })
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n", "(", ")"})
@@ -485,10 +489,10 @@ def _git_common_dir_has_marker(target_path: Path, markers: list[str]) -> bool:
                         if _path_has_marker(cd, markers):
                             return True
             except OSError:
-                return False
-            return False
-        if git_marker.is_dir():
-            return _path_has_marker(cur, markers)
+                pass
+        elif git_marker.is_dir():
+            if _path_has_marker(Path(os.path.realpath(str(cur))), markers):
+                return True
         if cur.parent == cur:
             break
         cur = cur.parent
@@ -567,7 +571,49 @@ def _parse_workbench_cfg(policy: dict[str, Any], home: Path) -> dict[str, Any] |
     }
 
 
-def _check_single_write_path(resolved: Path, cwd: str, policy: dict[str, Any], home: Path) -> dict[str, str] | None:
+def _candidate_in_redirect_roots(candidate: Path, redirect_real: Path, redirect_lex: Path) -> bool:
+    if candidate == redirect_real or redirect_real in candidate.parents:
+        return True
+    if candidate == redirect_lex or redirect_lex in candidate.parents:
+        return True
+    trusted_symlink_ids: set[tuple[int, int]] = set()
+    for p in (redirect_lex, *redirect_lex.parents):
+        if p.is_symlink():
+            try:
+                st = os.lstat(p)
+                trusted_symlink_ids.add((st.st_dev, st.st_ino))
+            except OSError:
+                return False
+    # Check ancestors of the matching redirect_real directory so neither a symlink
+    # pointing to a parent of redirect_workbench (e.g. protected/.agents -> wb_parent)
+    # bypasses lexical blocking nor a legitimate leaf symlink workbench accessed via an
+    # OS root alias (e.g. /var -> /private/var, /tmp -> /private/tmp) is falsely blocked.
+    root_fs = Path(candidate.anchor) if candidate.anchor else Path("/")
+    cur = candidate
+    for _ in range(len(candidate.parts)):
+        if Path(os.path.realpath(str(cur))) == redirect_real:
+            for anc in (cur, *cur.parents):
+                if not anc.is_symlink():
+                    continue
+                try:
+                    st = os.lstat(anc)
+                except OSError:
+                    return False
+                if (st.st_dev, st.st_ino) in trusted_symlink_ids:
+                    continue
+                if anc != cur and anc.parent == root_fs:
+                    continue
+                return False
+            return True
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _check_single_write_path(
+    resolved: Path, lexical: Path, cwd: str, policy: dict[str, Any], home: Path
+) -> dict[str, str] | None:
     _, _, protected_dirs = _autoloop_protected_roots()
     keys_root = Path(os.path.realpath(str(home / ".gemini" / "harness" / "keys")))
     for pdir in (*protected_dirs, keys_root):
@@ -599,10 +645,12 @@ def _check_single_write_path(resolved: Path, cwd: str, policy: dict[str, Any], h
         if not markers:
             continue
         redirect_raw = str(repo_rule.get("redirect_workbench") or "").strip()
+        redirect_real: Path | None = None
+        redirect_lex: Path | None = None
         if redirect_raw:
-            redirect_real = Path(os.path.realpath(str(_expand_path(redirect_raw, home))))
-            if resolved == redirect_real or redirect_real in resolved.parents:
-                continue
+            redirect_exp = _expand_path(redirect_raw, home)
+            redirect_real = Path(os.path.realpath(str(redirect_exp)))
+            redirect_lex = Path(os.path.abspath(str(redirect_exp)))
         basenames = frozenset(
             str(x).lower() for x in (repo_rule.get("forbidden_basenames") or DEFAULT_FORBIDDEN_BASENAMES)
         )
@@ -611,15 +659,20 @@ def _check_single_write_path(resolved: Path, cwd: str, policy: dict[str, Any], h
         )
         raw_fdirs = repo_rule.get("forbidden_dirs")
         fdirs = DEFAULT_FORBIDDEN_DIRS if raw_fdirs is None else frozenset(str(x).lower() for x in raw_fdirs)
-        if not _is_forbidden_process_doc(resolved, basenames, subdirs, fdirs):
-            continue
-        if _path_has_marker(resolved, markers) or _git_common_dir_has_marker(resolved, markers):
-            redirect = redirect_raw or "an external workbench directory"
-            repo_name = str(repo_rule.get("name") or markers[0])
-            return _deny(
-                f"Blocked by harness-guard: writing AI rule/process docs into protected repo `{repo_name}` ({resolved}) is prohibited. "
-                f"Redirect to: {redirect}"
-            )
+        for candidate in (resolved, lexical):
+            if redirect_real is not None and redirect_lex is not None and _candidate_in_redirect_roots(
+                candidate, redirect_real, redirect_lex
+            ):
+                continue
+            if not _is_forbidden_process_doc(candidate, basenames, subdirs, fdirs):
+                continue
+            if _path_has_marker(candidate, markers) or _git_common_dir_has_marker(candidate, markers):
+                redirect = redirect_raw or "an external workbench directory"
+                repo_name = str(repo_rule.get("name") or markers[0])
+                return _deny(
+                    f"Blocked by harness-guard: writing AI rule/process docs into protected repo `{repo_name}` ({candidate}) is prohibited. "
+                    f"Redirect to: {redirect}"
+                )
     return None
 
 
@@ -634,12 +687,17 @@ def check_write_target(args: dict[str, Any], cwd: str, policy: dict[str, Any]) -
         return _allow()
 
     home = _resolve_home()
+    cwd_clean = cwd.strip() if isinstance(cwd, str) else ""
+    cwd_lex = _expand_path(cwd_clean, home) if cwd_clean else None
     for raw_target in raw_targets:
-        p = _expand_path(raw_target, home)
-        if not p.is_absolute() and cwd:
-            p = _expand_path(cwd, home) / p
-        resolved = Path(os.path.realpath(str(p)))
-        denied = _check_single_write_path(resolved, cwd, policy, home)
+        p_raw = _expand_path(raw_target, home)
+        if not p_raw.is_absolute() and cwd_lex is not None:
+            p_lex = cwd_lex / p_raw
+        else:
+            p_lex = p_raw
+        lexical = Path(os.path.abspath(str(p_lex)))
+        resolved = Path(os.path.realpath(str(p_lex)))
+        denied = _check_single_write_path(resolved, lexical, cwd_clean, policy, home)
         if denied is not None:
             return denied
 

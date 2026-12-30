@@ -28,6 +28,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GEMINI_MD_BYTE_LIMIT = 3500
+COMBINED_L1_BYTE_LIMIT = 6500
 BASE_CORE_SKILLS = (
     "autoloop",
     "deep-probe",
@@ -149,12 +150,84 @@ def _load_python_script(mod_name: str, script_path: Path):
     return mod
 
 
-def check_l1_constitution(gemini_md: Path) -> tuple[list[str], int]:
+def _combined_l1_bytes(gemini_md: Path, config_agents_md: Path | None = None) -> tuple[int, int, int]:
+    """Return (gemini_bytes, agents_bytes, deduped_combined_bytes) without double-counting links."""
+    gemini_size = len(gemini_md.read_bytes()) if gemini_md.is_file() else 0
+    agents_size = len(config_agents_md.read_bytes()) if (config_agents_md is not None and config_agents_md.is_file()) else 0
+    if config_agents_md is not None and gemini_md.is_file() and config_agents_md.is_file():
+        if os.path.samefile(gemini_md, config_agents_md):
+            return gemini_size, agents_size, gemini_size
+    return gemini_size, agents_size, gemini_size + agents_size
+
+
+def _check_extra_global_entry_absent(path: Path, label: str) -> str | None:
+    if path.is_symlink():
+        target = os.readlink(path)
+        if not path.exists():
+            return f"Unexpected dangling {label} symlink: {path} -> {target}"
+        return f"Unexpected {label} symlink alias: {path} -> {target}"
+    if path.exists():
+        return f"Unexpected extra {label} present (zero-drift baseline violation): {path}"
+    return None
+
+
+def _check_global_rules_zero_drift(home: Path) -> list[str]:
+    errs: list[str] = []
+    extra_rule_files = (
+        home / ".gemini" / "AGENTS.md",
+        home / ".gemini" / "config" / "GEMINI.md",
+    )
+    extra_manifests = (
+        home / ".gemini" / "config" / "rules.json",
+        home / ".gemini" / "config" / "skills.json",
+    )
+    rules_dir = home / ".gemini" / "config" / "rules"
+
+    for rule_file in extra_rule_files:
+        msg = _check_extra_global_entry_absent(rule_file, "global rule file")
+        if msg:
+            errs.append(msg)
+    for manifest in extra_manifests:
+        msg = _check_extra_global_entry_absent(manifest, "global discovery manifest")
+        if msg:
+            errs.append(msg)
+
+    if rules_dir.is_symlink():
+        target = os.readlink(rules_dir)
+        kind = "symlink" if rules_dir.exists() else "dangling symlink"
+        errs.append(f"Unexpected {kind} at {rules_dir} -> {target} (zero-drift baseline violation)")
+        return errs
+    if not rules_dir.exists():
+        return errs
+    if not rules_dir.is_dir():
+        errs.append(f"Expected absent or empty directory at {rules_dir}, found non-directory entry")
+        return errs
+
+    def _on_walk_error(exc: OSError) -> None:
+        errs.append(f"Failed to scan {rules_dir} (unreadable/error, fail-closed): {exc}")
+
+    for dirpath, dirnames, filenames in os.walk(rules_dir, followlinks=False, onerror=_on_walk_error):
+        base = Path(dirpath)
+        for dname in sorted(dirnames):
+            dpath = base / dname
+            if dpath.is_symlink():
+                errs.append(
+                    f"Unexpected symlink subdirectory inside {rules_dir}: {dpath} -> {os.readlink(dpath)}"
+                )
+        for fname in sorted(filenames):
+            fpath = base / fname
+            if fname.lower() == ".ds_store" and not os.path.islink(fpath):
+                continue
+            errs.append(f"Unexpected entry inside {rules_dir} (zero-drift baseline violation): {fpath}")
+    return errs
+
+
+def check_l1_constitution(gemini_md: Path, config_agents_md: Path | None = None) -> tuple[list[str], int]:
     errs: list[str] = []
     if not gemini_md.is_file():
         return [f"Missing {gemini_md}"], 0
     raw = gemini_md.read_bytes()
-    size = len(raw)
+    size, _agents_size, combined = _combined_l1_bytes(gemini_md, config_agents_md)
     if size > GEMINI_MD_BYTE_LIMIT:
         errs.append(
             f"{gemini_md} exceeds hard byte ceiling: {size} B > {GEMINI_MD_BYTE_LIMIT} B "
@@ -164,6 +237,16 @@ def check_l1_constitution(gemini_md: Path) -> tuple[list[str], int]:
     for token in FORBIDDEN_RESIDUE:
         if token in text:
             errs.append(f"{gemini_md} contains retired residue token: {token!r}")
+    if config_agents_md is not None and config_agents_md.is_file():
+        if combined > COMBINED_L1_BYTE_LIMIT:
+            errs.append(
+                f"Combined L1 ({gemini_md} + {config_agents_md}) exceeds hard byte ceiling: "
+                f"{combined} B > {COMBINED_L1_BYTE_LIMIT} B"
+            )
+        agents_text = config_agents_md.read_bytes().decode("utf-8")
+        for token in FORBIDDEN_RESIDUE:
+            if token in agents_text:
+                errs.append(f"{config_agents_md} contains retired residue token: {token!r}")
     return errs, size
 
 
@@ -353,8 +436,9 @@ def check_runtime_home(home: Path) -> tuple[list[str], int]:
     models_json = harness_root / "config" / "models.json"
     guard_script = harness_root / "hooks" / "harness-guard.py"
 
-    l1_errs, size = check_l1_constitution(gemini_md)
+    l1_errs, size = check_l1_constitution(gemini_md, home / ".gemini" / "config" / "AGENTS.md")
     errs.extend(l1_errs)
+    errs.extend(_check_global_rules_zero_drift(home))
     errs.extend(check_models_config(models_json))
     sim_errs, _ = check_sim_ledger(harness_root / "docs" / "SIM.md")
     errs.extend(sim_errs)
@@ -473,7 +557,10 @@ def check_runtime_home(home: Path) -> tuple[list[str], int]:
 
 def check_repo(repo_root: Path) -> tuple[list[str], int]:
     errs: list[str] = []
-    l1_errs, size = check_l1_constitution(repo_root / "templates" / "GEMINI.md")
+    l1_errs, size = check_l1_constitution(
+        repo_root / "templates" / "GEMINI.md",
+        repo_root / "templates" / "AGENTS.md",
+    )
     errs.extend(l1_errs)
     errs.extend(check_models_config(repo_root / "config" / "models.json"))
     sim_errs, _ = check_sim_ledger(repo_root / "docs" / "SIM.md")

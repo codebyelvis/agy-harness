@@ -21,7 +21,11 @@
         "design"
       ],
       "forbidden_dirs": [
-        "openspec"
+        "openspec",
+        ".agents",
+        ".agent",
+        "_agents",
+        "_agent"
       ]
     }
   ],
